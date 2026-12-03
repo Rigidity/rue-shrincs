@@ -1,0 +1,275 @@
+//! Bundles of `p2_shrincs` spends: each spend's signature covers only its own
+//! coin, so a spend that leaves value unclaimed can be lifted into an
+//! attacker's bundle. `spend_p2_shrincs_coins` links the spends and reserves
+//! the fee so that can't happen.
+
+#![cfg(feature = "chia")]
+
+use chia_bls::Signature as BlsSignature;
+use chia_protocol::{Bytes32, Coin, CoinSpend, SpendBundle};
+use chia_puzzle_types::Memos;
+use chia_sdk_driver::SpendContext;
+use chia_sdk_test::Simulator;
+use chia_sdk_types::Conditions;
+use clvm_utils::tree_hash_atom;
+use shrincs_driver::puzzle::{
+    P2ShrincsError, p2_shrincs_puzzle_hash, spend_p2_shrincs, spend_p2_shrincs_coins,
+};
+use shrincs_driver::{
+    CounterStore, MemoryCounterStore as Store, PublicKey, SecretKey, StatefulSigner, TreeShape,
+    keygen,
+};
+
+const DEST: Bytes32 = Bytes32::new([0xDD; 32]);
+const ATTACKER: Bytes32 = Bytes32::new([0xEE; 32]);
+
+fn key(seed: u8) -> (SecretKey, PublicKey) {
+    keygen(&[seed; 48], TreeShape::Unbalanced, 16).unwrap()
+}
+
+fn new_signer(sk: &SecretKey, pk: &PublicKey) -> StatefulSigner<Store> {
+    StatefulSigner::new(sk.clone(), Store::new(pk, 0)).unwrap()
+}
+
+fn submit(sim: &mut Simulator, coin_spends: &[CoinSpend]) -> bool {
+    let bundle = SpendBundle::new(coin_spends.to_vec(), BlsSignature::default());
+    sim.new_transaction(bundle).is_ok()
+}
+
+fn pay(amount: u64) -> Conditions {
+    Conditions::new().create_coin(DEST, amount, Memos::None)
+}
+
+/// A spend of a fresh attacker coin (puzzle `1`, so the solution is its
+/// conditions) worth `amount` that creates `amount + steal` for the attacker.
+fn attacker_spend(sim: &mut Simulator, amount: u64, steal: u64) -> CoinSpend {
+    let mut ctx = SpendContext::new();
+    let coin = sim.new_coin(tree_hash_atom(&[1]).into(), amount);
+    let puzzle = ctx.new_atom(&[1]).unwrap();
+    let conditions = Conditions::new().create_coin(ATTACKER, amount + steal, Memos::None);
+    let solution = ctx.alloc(&conditions).unwrap();
+    CoinSpend::new(
+        coin,
+        ctx.serialize(&puzzle).unwrap(),
+        ctx.serialize(&solution).unwrap(),
+    )
+}
+
+fn attacker_balance(sim: &Simulator) -> u64 {
+    sim.unspent_coins(ATTACKER, false)
+        .iter()
+        .map(|coin| coin.amount)
+        .sum()
+}
+
+/// The attack on hand-built spends: one coin creates the outputs and another
+/// only melts. The melting spend is lifted into the attacker's bundle.
+#[test]
+fn unlinked_melting_spend_can_be_lifted() {
+    let mut sim = Simulator::new();
+    let (sk, pk) = key(1);
+    let puzzle_hash = p2_shrincs_puzzle_hash(&pk);
+    let mut signer = new_signer(&sk, &pk);
+    let mut ctx = SpendContext::new();
+    let payer = sim.new_coin(puzzle_hash, 1_000);
+    let melter = sim.new_coin(puzzle_hash, 1_000);
+    let _pays = spend_p2_shrincs(&mut ctx, payer, &pk, pay(2_000), &mut signer).unwrap();
+    let melts = spend_p2_shrincs(&mut ctx, melter, &pk, Conditions::new(), &mut signer).unwrap();
+
+    let theft = attacker_spend(&mut sim, 1, 1_000);
+    assert!(submit(&mut sim, &[melts, theft]), "the lifted spend works");
+    assert_eq!(attacker_balance(&sim), 1_001);
+}
+
+/// The attack on an implicit fee: the attacker adds a coin to the whole
+/// bundle that creates the surplus for themselves.
+#[test]
+fn implicit_fee_can_be_claimed() {
+    let mut sim = Simulator::new();
+    let (sk, pk) = key(2);
+    let mut signer = new_signer(&sk, &pk);
+    let mut ctx = SpendContext::new();
+    let coin = sim.new_coin(p2_shrincs_puzzle_hash(&pk), 1_000);
+    let spend = spend_p2_shrincs(&mut ctx, coin, &pk, pay(900), &mut signer).unwrap();
+
+    let theft = attacker_spend(&mut sim, 1, 100);
+    assert!(submit(&mut sim, &[spend, theft]));
+    assert_eq!(attacker_balance(&sim), 101);
+}
+
+/// Every nonempty, proper subset of a linked bundle's spends fails, alone or
+/// with an attacker coin claiming the subset's surplus; the whole bundle works.
+#[test]
+fn linked_spends_cannot_be_lifted() {
+    let mut sim = Simulator::new();
+    let (sk, pk) = key(3);
+    let puzzle_hash = p2_shrincs_puzzle_hash(&pk);
+    let mut signer = new_signer(&sk, &pk);
+    let mut ctx = SpendContext::new();
+    let amounts = [1_000, 2_000, 3_000];
+    let coins: Vec<Coin> = amounts
+        .iter()
+        .map(|&amount| sim.new_coin(puzzle_hash, amount))
+        .collect();
+    let spends =
+        spend_p2_shrincs_coins(&mut ctx, &coins, &pk, pay(5_900), 100, &mut signer).unwrap();
+    assert_eq!(spends.len(), 3);
+    assert_eq!(signer.store().next_counter().unwrap(), 3);
+
+    for mask in 1..7u32 {
+        let subset: Vec<CoinSpend> = (0..3)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| spends[i].clone())
+            .collect();
+        assert!(!submit(&mut sim, &subset), "subset {mask:03b} alone");
+        // The first coin pays 6,000 (outputs and fee), the others nothing.
+        let input: u64 = (0..3)
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| amounts[i])
+            .sum();
+        let paid = if mask & 1 != 0 { 6_000 } else { 0 };
+        if let Some(surplus) = input.checked_sub(paid).filter(|&s| s > 0) {
+            let mut bundle = subset;
+            bundle.push(attacker_spend(&mut sim, 1, surplus));
+            assert!(!submit(&mut sim, &bundle), "subset {mask:03b} with a thief");
+        }
+    }
+    assert_eq!(attacker_balance(&sim), 0);
+
+    assert!(submit(&mut sim, &spends));
+    let paid: u64 = sim
+        .unspent_coins(DEST, false)
+        .iter()
+        .map(|coin| coin.amount)
+        .sum();
+    assert_eq!(paid, 5_900);
+}
+
+/// With the fee reserved in the signed conditions, an attacker coin added to
+/// the bundle can't take any of it, with one coin or several.
+#[test]
+fn reserved_fee_cannot_be_claimed() {
+    let mut sim = Simulator::new();
+    let (sk, pk) = key(4);
+    let puzzle_hash = p2_shrincs_puzzle_hash(&pk);
+    let mut signer = new_signer(&sk, &pk);
+    let mut ctx = SpendContext::new();
+    for amounts in [&[1_000][..], &[600, 400]] {
+        let coins: Vec<Coin> = amounts
+            .iter()
+            .map(|&amount| sim.new_coin(puzzle_hash, amount))
+            .collect();
+        let spends =
+            spend_p2_shrincs_coins(&mut ctx, &coins, &pk, pay(900), 100, &mut signer).unwrap();
+        for steal in [1, 100] {
+            let mut bundle = spends.clone();
+            bundle.push(attacker_spend(&mut sim, 1, steal));
+            assert!(!submit(&mut sim, &bundle), "stealing {steal} of the fee");
+        }
+        // An unrelated coin that takes nothing may still join the bundle.
+        let mut bundle = spends.clone();
+        bundle.push(attacker_spend(&mut sim, 1, 0));
+        assert!(submit(&mut sim, &bundle));
+    }
+}
+
+/// Two bundles over overlapping coins (say, the first signed again with other
+/// outputs). Mixing their spends would release a melting coin's value; a ring
+/// of `ASSERT_CONCURRENT_SPEND` allows the mix, the nonce-bound ring doesn't.
+#[test]
+fn spends_from_two_bundles_cannot_be_mixed() {
+    let (sk, pk) = key(5);
+    let puzzle_hash = p2_shrincs_puzzle_hash(&pk);
+
+    // The concurrent-spend ring, built by hand: bundle A spends [c1, c2] and
+    // bundle B spends [c2, c3], the first coin of each paying out both.
+    let mut sim = Simulator::new();
+    let mut signer = new_signer(&sk, &pk);
+    let mut ctx = SpendContext::new();
+    let [c1, c2, c3] = [0; 3].map(|_| sim.new_coin(puzzle_hash, 1_000));
+    let mut ring = |coin: Coin, next: Coin, conditions: Conditions| {
+        let conditions = conditions.assert_concurrent_spend(next.coin_id());
+        spend_p2_shrincs(&mut ctx, coin, &pk, conditions, &mut signer).unwrap()
+    };
+    let a1 = ring(c1, c2, pay(2_000));
+    let a2 = ring(c2, c1, Conditions::new());
+    let _b2 = ring(c2, c3, pay(2_000));
+    let b3 = ring(c3, c2, Conditions::new());
+    // c1 pays 2,000 and asserts c2; c2 (from A) melts and asserts c1; c3
+    // (from B) melts and asserts c2. All assertions hold, and c3's 1,000 is
+    // left for the attacker.
+    let theft = attacker_spend(&mut sim, 1, 1_000);
+    assert!(submit(&mut sim, &[a1, a2, b3, theft]));
+    assert_eq!(attacker_balance(&sim), 1_001);
+
+    // The same two bundles from spend_p2_shrincs_coins.
+    let mut sim = Simulator::new();
+    let mut signer = new_signer(&sk, &pk);
+    let mut ctx = SpendContext::new();
+    let [c1, c2, c3] = [0; 3].map(|_| sim.new_coin(puzzle_hash, 1_000));
+    let a = spend_p2_shrincs_coins(&mut ctx, &[c1, c2], &pk, pay(2_000), 0, &mut signer).unwrap();
+    let b = spend_p2_shrincs_coins(&mut ctx, &[c2, c3], &pk, pay(2_000), 0, &mut signer).unwrap();
+    let theft = attacker_spend(&mut sim, 1, 1_000);
+    let mixed = [a[0].clone(), a[1].clone(), b[1].clone(), theft];
+    assert!(!submit(&mut sim, &mixed));
+    assert_eq!(attacker_balance(&sim), 0);
+    // Either bundle on its own still works.
+    assert!(submit(&mut sim, &b));
+}
+
+#[test]
+fn bad_bundles_are_refused_before_signing() {
+    let (sk, pk) = key(6);
+    let (other_sk, other_pk) = key(7);
+    let puzzle_hash = p2_shrincs_puzzle_hash(&pk);
+    let mut ctx = SpendContext::new();
+    let mut signer = new_signer(&sk, &pk);
+    let a = Coin::new(Bytes32::new([1; 32]), puzzle_hash, 1_000);
+    let b = Coin::new(Bytes32::new([2; 32]), puzzle_hash, 500);
+    let foreign = Coin::new(
+        Bytes32::new([3; 32]),
+        p2_shrincs_puzzle_hash(&other_pk),
+        500,
+    );
+
+    let mut spend = |coins: &[Coin], conditions: Conditions, fee: u64| {
+        spend_p2_shrincs_coins(&mut ctx, coins, &pk, conditions, fee, &mut signer)
+    };
+    assert!(matches!(
+        spend(&[], Conditions::new(), 0),
+        Err(P2ShrincsError::NoCoins)
+    ));
+    assert!(matches!(
+        spend(&[a, b, a], pay(2_500), 0),
+        Err(P2ShrincsError::DuplicateCoin(id)) if id == a.coin_id()
+    ));
+    assert!(matches!(
+        spend(&[a, foreign], pay(1_500), 0),
+        Err(P2ShrincsError::PuzzleHashMismatch { .. })
+    ));
+    // Value left over, too little, and a fee that covers the gap.
+    for (conditions, fee, output) in [
+        (pay(1_400), 0, 1_400),
+        (pay(1_400), 99, 1_499),
+        (pay(1_500), 1, 1_501),
+        (pay(1_000).reserve_fee(400), 0, 1_400),
+    ] {
+        assert!(matches!(
+            spend(&[a, b], conditions, fee),
+            Err(P2ShrincsError::UnbalancedValue { input: 1_500, output: o }) if o == output
+        ));
+    }
+    assert!(matches!(
+        spend(&[a, b], pay(1_000).reserve_fee(400), 100),
+        Ok(spends) if spends.len() == 2
+    ));
+    assert_eq!(signer.store().next_counter().unwrap(), 2);
+
+    // The signer must hold the coins' key.
+    let mut wrong = StatefulSigner::new(other_sk, Store::new(&other_pk, 0)).unwrap();
+    assert!(matches!(
+        spend_p2_shrincs_coins(&mut ctx, &[a], &pk, pay(1_000), 0, &mut wrong),
+        Err(P2ShrincsError::KeyMismatch)
+    ));
+    assert_eq!(wrong.store().next_counter().unwrap(), 0);
+}

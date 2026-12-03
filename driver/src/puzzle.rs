@@ -10,6 +10,31 @@
 //! The delegated solution is not signed, so a delegated puzzle must not trust
 //! it. [`spend_p2_shrincs`] uses a quoted list of conditions, which ignores it.
 //!
+//! # Unclaimed value
+//!
+//! **Every `p2_shrincs` spend must account for all of its coin's value in its
+//! own signed conditions.** A signature covers only `DOMAIN ||
+//! tree_hash(delegated_puzzle) || my_coin_id`, never the rest of the spend
+//! bundle, so unlike a bundle of standard coins under one aggregated BLS
+//! signature, each `p2_shrincs` spend is valid on its own. Anyone who sees a
+//! spend in the mempool can copy it into a bundle of their own:
+//!
+//! - A coin whose spend creates less than its value (for example one that only
+//!   melts its value while another coin in the bundle creates the outputs) can
+//!   be lifted out of the bundle on its own, and the attacker's coin added
+//!   beside it creates the surplus for the attacker.
+//! - A fee left as implicit surplus (inputs minus outputs, with no
+//!   `RESERVE_FEE`) can be claimed the same way: the attacker takes the whole
+//!   bundle and adds a coin that creates more than it spends.
+//!
+//! Use [`spend_p2_shrincs_coins`] to spend one or more coins: it checks that
+//! the outputs and fee add up to exactly the coins' value, reserves the fee
+//! with `RESERVE_FEE` in the signed conditions, and links the coins so that no
+//! subset of the spends is valid without the rest. Use [`spend_p2_shrincs`] or
+//! [`P2ShrincsLayer::delegated_spend`] directly only when the signed conditions
+//! account for the whole coin themselves (they create its full value, reserve
+//! any fee, and assert whatever other spends they depend on).
+//!
 //! The compiled programs are embedded from `build/` at compile time, so run
 //! `rue build --all --hash` before building this crate after changing a puzzle.
 //!
@@ -20,7 +45,7 @@
 //! use chia_sdk_driver::SpendContext;
 //! use chia_sdk_types::Conditions;
 //! use shrincs_driver::{StatefulSigner, TreeShape, keygen};
-//! use shrincs_driver::puzzle::{p2_shrincs_puzzle_hash, spend_p2_shrincs};
+//! use shrincs_driver::puzzle::{p2_shrincs_puzzle_hash, spend_p2_shrincs_coins};
 //!
 //! let (sk, pk) = keygen(&[7u8; 48], TreeShape::Unbalanced, 4)?; // seed from a CSPRNG
 //!
@@ -33,10 +58,10 @@
 //! let coin = Coin::new(Bytes32::new([1; 32]), p2_shrincs_puzzle_hash(&pk), 1_000);
 //! let mut ctx = SpendContext::new();
 //! let recipient = Bytes32::new([2; 32]);
-//! // Every mojo of the coin goes to an output, so nothing is left unclaimed.
+//! // Outputs plus the fee must add up to the coins' value exactly.
 //! let conditions = Conditions::new().create_coin(recipient, 1_000, ctx.hint(recipient)?);
-//! let coin_spend = spend_p2_shrincs(&mut ctx, coin, &pk, conditions, &mut signer)?;
-//! assert_eq!(coin_spend.coin, coin);
+//! let coin_spends = spend_p2_shrincs_coins(&mut ctx, &[coin], &pk, conditions, 0, &mut signer)?;
+//! assert_eq!(coin_spends[0].coin, coin);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -48,7 +73,7 @@ use std::borrow::Cow;
 
 use chia_protocol::{Bytes, Bytes32, Bytes48, Coin, CoinSpend};
 use chia_sdk_driver::{DriverError, Layer, Puzzle, Spend, SpendContext};
-use chia_sdk_types::{Conditions, Mod};
+use chia_sdk_types::{Condition, Conditions, Mod, announcement_id};
 use clvm_traits::{FromClvm, ToClvm};
 use clvm_utils::{ToTreeHash, TreeHash};
 use clvmr::cost::Cost;
@@ -112,6 +137,10 @@ pub const VERIFY_PUZZLE: [u8; hex_len(VERIFY_HEX)] = decode_hex(VERIFY_HEX);
 
 /// The tree hash of [`VERIFY_PUZZLE`], as written by `rue build --hash`.
 pub const VERIFY_PUZZLE_HASH: TreeHash = TreeHash::new(decode_hex(VERIFY_HASH_HEX));
+
+/// The domain separator [`spend_p2_shrincs_coins`] prefixes to the nonce that
+/// links a bundle's spends.
+pub const BUNDLE_NONCE_DOMAIN: &[u8] = b"chia-shrincs-p2-v1-bundle";
 
 /// The domain separator the puzzle prefixes to every signed message.
 pub const SPEND_MESSAGE_DOMAIN: &[u8] = b"chia-shrincs-p2-v1";
@@ -200,6 +229,25 @@ pub enum P2ShrincsError {
         expected: Bytes32,
         /// The coin's puzzle hash.
         actual: Bytes32,
+    },
+    /// [`spend_p2_shrincs_coins`] was given no coins.
+    #[error("no coins to spend")]
+    NoCoins,
+    /// [`spend_p2_shrincs_coins`] was given the same coin twice.
+    #[error("coin {0} is listed more than once")]
+    DuplicateCoin(Bytes32),
+    /// The outputs and fee don't add up to the value of the coins being spent,
+    /// so value would be left for anyone to claim (or the bundle would try to
+    /// spend value it doesn't have).
+    #[error(
+        "the coins hold {input} mojos, but the outputs, reserved fees and fee add up to {output}"
+    )]
+    UnbalancedValue {
+        /// The total value of the coins.
+        input: u128,
+        /// The `CREATE_COIN` and `RESERVE_FEE` amounts in the conditions plus
+        /// the fee.
+        output: u128,
     },
 }
 
@@ -291,6 +339,10 @@ impl P2ShrincsLayer {
     /// Spends a coin with an arbitrary delegated spend: signs the delegated
     /// puzzle's tree hash and `coin_id` with `signer` and returns the
     /// `p2_shrincs` puzzle and solution.
+    ///
+    /// The spend is valid on its own, in any bundle, so the delegated puzzle's
+    /// conditions must account for the coin's whole value; see
+    /// [Unclaimed value](crate::puzzle#unclaimed-value).
     pub fn delegated_spend<S: SpendSigner + ?Sized>(
         &self,
         ctx: &mut SpendContext,
@@ -362,6 +414,12 @@ impl ToTreeHash for P2ShrincsLayer {
 /// Builds a [`CoinSpend`] for a `p2_shrincs` coin whose delegated puzzle is
 /// `(q . conditions)`, signed by `signer` (which must hold `public_key`).
 ///
+/// **This is the low-level builder: prefer [`spend_p2_shrincs_coins`].** The
+/// spend is valid on its own, in any bundle, so `conditions` must account for
+/// the coin's whole value: any value they don't create, and any fee they don't
+/// reserve with `RESERVE_FEE`, can be claimed by whoever sees the spend. See
+/// [Unclaimed value](crate::puzzle#unclaimed-value).
+///
 /// The coin spend is returned, not added to `ctx`; insert it with
 /// [`SpendContext::insert`] or put it in a spend bundle yourself. Each call
 /// with a [`StatefulSigner`] uses up a stateful counter, even if the spend is
@@ -384,6 +442,111 @@ pub fn spend_p2_shrincs<S: SpendSigner + ?Sized>(
     let puzzle_reveal = ctx.serialize(&spend.puzzle)?;
     let solution = ctx.serialize(&spend.solution)?;
     Ok(CoinSpend::new(coin, puzzle_reveal, solution))
+}
+
+/// The nonce [`spend_p2_shrincs_coins`] links a bundle's spends with:
+/// `sha256(BUNDLE_NONCE_DOMAIN || len(coins) as u32 || coin_id... ||
+/// conditions_hash || fee as u64)`, with big-endian integers.
+pub fn bundle_nonce(coin_ids: &[Bytes32], conditions_hash: Bytes32, fee: u64) -> Bytes32 {
+    let mut hasher = Sha256::new();
+    hasher.update(BUNDLE_NONCE_DOMAIN);
+    hasher.update((coin_ids.len() as u32).to_be_bytes());
+    for coin_id in coin_ids {
+        hasher.update(coin_id);
+    }
+    hasher.update(conditions_hash);
+    hasher.update(fee.to_be_bytes());
+    Bytes32::new(hasher.finalize().into())
+}
+
+/// Spends one or more `p2_shrincs` coins locked to `public_key` as one bundle
+/// that pays out `conditions` and `fee`, with no value left for anyone else to
+/// claim. Returns one [`CoinSpend`] per coin, in the order of `coins`; submit
+/// them together in one spend bundle.
+///
+/// `conditions` (the outputs, plus any other conditions) and a `RESERVE_FEE`
+/// of `fee` (when it is not 0) go in the first coin's signed conditions. Read
+/// [Unclaimed value](crate::puzzle#unclaimed-value) for why the rest is needed:
+///
+/// - **Value.** The `CREATE_COIN` and `RESERVE_FEE` amounts in `conditions`,
+///   plus `fee`, must add up to exactly the coins' total value, or the call
+///   fails with [`P2ShrincsError::UnbalancedValue`]. With the fee reserved,
+///   no coin an attacker adds to the bundle can take any of it: the bundle's
+///   fee would drop below the reserve.
+/// - **Linking.** With more than one coin, every coin's signed conditions
+///   create a coin announcement of a nonce ([`bundle_nonce`], which commits to
+///   every coin ID, `conditions` and `fee`) and assert the next coin's
+///   announcement of it, the last coin asserting the first's. These rings
+///   leave no subset of the spends valid on its own: in any nonempty, proper
+///   subset, some coin's successor in the ring is missing, so that coin's
+///   assertion fails. The nonce also stops spends of the same coin from two
+///   different bundles (say, one signed again with a higher fee) being mixed:
+///   with a ring of `ASSERT_CONCURRENT_SPEND`, which only asserts that the
+///   next coin is spent somehow, an attacker can combine a coin that melts in
+///   one bundle with the next coin's spend from another and claim the value.
+///
+/// Everything is checked before anything is signed: the coins must be
+/// distinct and locked to `public_key`, and the signer must hold it. Each coin
+/// then takes one signature, so a [`StatefulSigner`] uses one stateful counter
+/// per coin, whether or not the bundle is broadcast. Don't sign two different
+/// bundles over the same coins unless you're sure the first can never be
+/// confirmed: either may then be confirmed (though never a mix of the two).
+pub fn spend_p2_shrincs_coins<S: SpendSigner + ?Sized>(
+    ctx: &mut SpendContext,
+    coins: &[Coin],
+    public_key: &PublicKey,
+    conditions: Conditions,
+    fee: u64,
+    signer: &mut S,
+) -> Result<Vec<CoinSpend>, P2ShrincsError> {
+    if coins.is_empty() {
+        return Err(P2ShrincsError::NoCoins);
+    }
+    let coin_ids: Vec<Bytes32> = coins.iter().map(Coin::coin_id).collect();
+    for (i, coin_id) in coin_ids.iter().enumerate() {
+        if coin_ids[..i].contains(coin_id) {
+            return Err(P2ShrincsError::DuplicateCoin(*coin_id));
+        }
+    }
+    for coin in coins {
+        check_puzzle_hash(coin, public_key)?;
+    }
+    if signer.public_key() != *public_key {
+        return Err(P2ShrincsError::KeyMismatch);
+    }
+
+    let input: u128 = coins.iter().map(|coin| u128::from(coin.amount)).sum();
+    let output: u128 = conditions
+        .iter()
+        .map(|condition| match condition {
+            Condition::CreateCoin(create) => u128::from(create.amount),
+            Condition::ReserveFee(reserve) => u128::from(reserve.amount),
+            _ => 0,
+        })
+        .sum::<u128>()
+        + u128::from(fee);
+    if input != output {
+        return Err(P2ShrincsError::UnbalancedValue { input, output });
+    }
+
+    let conditions_ptr = ctx.alloc(&conditions)?;
+    let nonce = bundle_nonce(&coin_ids, ctx.tree_hash(conditions_ptr).into(), fee);
+    let mut first = Some(conditions);
+    let mut coin_spends = Vec::with_capacity(coins.len());
+    for (i, coin) in coins.iter().enumerate() {
+        let mut signed = first.take().unwrap_or_default();
+        if i == 0 && fee > 0 {
+            signed = signed.reserve_fee(fee);
+        }
+        if coins.len() > 1 {
+            let next = coin_ids[(i + 1) % coins.len()];
+            signed = signed
+                .create_coin_announcement(nonce.to_vec().into())
+                .assert_coin_announcement(announcement_id(next, nonce));
+        }
+        coin_spends.push(spend_p2_shrincs(ctx, *coin, public_key, signed, signer)?);
+    }
+    Ok(coin_spends)
 }
 
 /// Why [`run_verifier`] rejected its inputs.
