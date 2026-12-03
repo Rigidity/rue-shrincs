@@ -9,6 +9,10 @@
 //!
 //! The delegated solution is not signed, so a delegated puzzle must not trust
 //! it. [`spend_p2_shrincs`] uses a quoted list of conditions, which ignores it.
+//! Anyone who sees a spend can still replace its delegated solution with any
+//! value: no value moves and the conditions are unchanged, but the spend's
+//! bytes (so its cost) and the spend bundle's ID change. Don't track a pending
+//! bundle by its ID; watch for its coins being spent instead.
 //!
 //! # Unclaimed value
 //!
@@ -483,7 +487,9 @@ pub fn bundle_nonce(coin_ids: &[Bytes32], conditions_hash: Bytes32, fee: u64) ->
 ///   announcement of it, the last coin asserting the first's. These rings
 ///   leave no subset of the spends valid on its own: in any nonempty, proper
 ///   subset, some coin's successor in the ring is missing, so that coin's
-///   assertion fails. The nonce also stops spends of the same coin from two
+///   assertion fails. They must be coin announcements: every coin of the key
+///   shares a puzzle hash, so with puzzle announcements each coin would
+///   satisfy its own assertion. The nonce also stops spends of the same coin from two
 ///   different bundles (say, one signed again with a higher fee) being mixed:
 ///   with a ring of `ASSERT_CONCURRENT_SPEND`, which only asserts that the
 ///   next coin is spent somehow, an attacker can combine a coin that melts in
@@ -543,6 +549,14 @@ pub fn spend_p2_shrincs_coins<S: SpendSigner + ?Sized>(
             signed = signed.reserve_fee(fee);
         }
         if coins.len() > 1 {
+            // SECURITY: these must be COIN announcements, never puzzle
+            // announcements. Every coin locked to one key has the same puzzle
+            // hash, so a puzzle announcement made by a coin satisfies its own
+            // assertion of "the next coin's" announcement: each spend would be
+            // valid alone, and a melting spend could be lifted into an
+            // attacker's bundle (see `puzzle_announcement_ring_would_be_liftable`
+            // in tests/bundle.rs). A coin announcement's ID commits to the
+            // announcing coin's ID, which only that coin can produce.
             let next = coin_ids[(i + 1) % coins.len()];
             signed = signed
                 .create_coin_announcement(nonce.to_vec().into())

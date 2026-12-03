@@ -6,15 +6,17 @@
 #![cfg(feature = "chia")]
 
 use chia_bls::Signature as BlsSignature;
-use chia_protocol::{Bytes32, Coin, CoinSpend, SpendBundle};
+use chia_protocol::{Bytes32, Coin, CoinSpend, Program, SpendBundle};
 use chia_puzzle_types::Memos;
 use chia_sdk_driver::SpendContext;
 use chia_sdk_test::Simulator;
-use chia_sdk_types::Conditions;
+use chia_sdk_types::{Conditions, announcement_id};
+use clvm_traits::{FromClvm, ToClvm};
 use clvm_utils::tree_hash_atom;
+use clvmr::{Allocator, NodePtr};
 use shrincs_driver::puzzle::{
-    BUNDLE_NONCE_DOMAIN, P2ShrincsError, SPEND_MESSAGE_DOMAIN, p2_shrincs_puzzle_hash,
-    spend_p2_shrincs, spend_p2_shrincs_coins,
+    BUNDLE_NONCE_DOMAIN, P2ShrincsError, P2ShrincsSolution, SPEND_MESSAGE_DOMAIN, bundle_nonce,
+    p2_shrincs_puzzle_hash, spend_p2_shrincs, spend_p2_shrincs_coins,
 };
 use shrincs_driver::{
     CounterStore, MemoryCounterStore as Store, PublicKey, SecretKey, StatefulSigner, TreeShape,
@@ -281,4 +283,77 @@ fn bad_bundles_are_refused_before_signing() {
 fn nonce_domain_is_not_a_prefix_of_the_message_domain() {
     assert!(!BUNDLE_NONCE_DOMAIN.starts_with(SPEND_MESSAGE_DOMAIN));
     assert!(!SPEND_MESSAGE_DOMAIN.starts_with(BUNDLE_NONCE_DOMAIN));
+}
+
+/// Why the ring uses coin announcements: every coin of a key shares a puzzle
+/// hash, so in a ring of puzzle announcements a lone coin's own announcement
+/// satisfies its assertion of "the next coin's", and a melting spend can be
+/// lifted into an attacker's bundle. Guards the comment in
+/// `spend_p2_shrincs_coins` against a switch to puzzle announcements.
+#[test]
+fn puzzle_announcement_ring_would_be_liftable() {
+    let mut sim = Simulator::new();
+    let (sk, pk) = key(8);
+    let puzzle_hash = p2_shrincs_puzzle_hash(&pk);
+    let mut signer = new_signer(&sk, &pk);
+    let mut ctx = SpendContext::new();
+    let c1 = sim.new_coin(puzzle_hash, 1_000);
+    let c2 = sim.new_coin(puzzle_hash, 1_000);
+    let nonce = bundle_nonce(&[c1.coin_id(), c2.coin_id()], Bytes32::default(), 0);
+    let ring = |conditions: Conditions| {
+        conditions
+            .create_puzzle_announcement(nonce.to_vec().into())
+            .assert_puzzle_announcement(announcement_id(puzzle_hash, nonce))
+    };
+    let _pays = spend_p2_shrincs(&mut ctx, c1, &pk, ring(pay(2_000)), &mut signer).unwrap();
+    let melts = spend_p2_shrincs(&mut ctx, c2, &pk, ring(Conditions::new()), &mut signer).unwrap();
+
+    let theft = attacker_spend(&mut sim, 1, 1_000);
+    assert!(submit(&mut sim, &[melts, theft]), "the lifted spend works");
+    assert_eq!(attacker_balance(&sim), 1_001);
+
+    // The coin-announcement ring from spend_p2_shrincs_coins doesn't allow it.
+    let c3 = sim.new_coin(puzzle_hash, 1_000);
+    let c4 = sim.new_coin(puzzle_hash, 1_000);
+    let spends =
+        spend_p2_shrincs_coins(&mut ctx, &[c3, c4], &pk, pay(2_000), 0, &mut signer).unwrap();
+    let theft = attacker_spend(&mut sim, 1, 1_000);
+    assert!(!submit(&mut sim, &[spends[1].clone(), theft]));
+    assert_eq!(attacker_balance(&sim), 1_001);
+}
+
+/// The delegated solution isn't signed, so anyone can replace it (here with a
+/// 4 KB junk atom) and the spend stays valid. The quoted conditions ignore
+/// it, so no value moves, but the spend's bytes and cost, and the spend
+/// bundle's ID, change.
+#[test]
+fn delegated_solution_is_malleable() {
+    let mut sim = Simulator::new();
+    let (sk, pk) = key(9);
+    let puzzle_hash = p2_shrincs_puzzle_hash(&pk);
+    let mut signer = new_signer(&sk, &pk);
+    let mut ctx = SpendContext::new();
+    let c1 = sim.new_coin(puzzle_hash, 1_000);
+    let c2 = sim.new_coin(puzzle_hash, 1_000);
+    let mut spends =
+        spend_p2_shrincs_coins(&mut ctx, &[c1, c2], &pk, pay(2_000), 0, &mut signer).unwrap();
+    let original = SpendBundle::new(spends.clone(), BlsSignature::default()).name();
+
+    let mut a = Allocator::new();
+    let solution = spends[1].solution.to_clvm(&mut a).unwrap();
+    let mut parsed = P2ShrincsSolution::<NodePtr, NodePtr>::from_clvm(&a, solution).unwrap();
+    parsed.delegated_solution = a.new_atom(&[0xAB; 4096]).unwrap();
+    let solution = parsed.to_clvm(&mut a).unwrap();
+    spends[1].solution = Program::from_clvm(&a, solution).unwrap();
+    let modified = SpendBundle::new(spends.clone(), BlsSignature::default()).name();
+    assert_ne!(original, modified);
+
+    assert!(submit(&mut sim, &spends));
+    let paid: u64 = sim
+        .unspent_coins(DEST, false)
+        .iter()
+        .map(|coin| coin.amount)
+        .sum();
+    assert_eq!(paid, 2_000);
+    assert_eq!(attacker_balance(&sim), 0);
 }
