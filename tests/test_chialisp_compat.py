@@ -52,9 +52,12 @@ class ShrincsTests(unittest.TestCase):
         cls.costs = {}
 
     def execute(self, encoded):
+        # The solution goes through a file, since Linux limits one argument to 128 KiB.
+        solution = Path(self.temp.name) / 'solution.hex'
+        solution.write_text(encoded.hex())
         r = subprocess.run(
             [os.environ.get('CHIALISP_BRUN', 'brun'), '-x', '-d',
-             '-c', '-m', '11000000000', str(self.program), encoded.hex()],
+             '-c', '-m', '11000000000', str(self.program), str(solution)],
             text=True, capture_output=True, timeout=30,
         )
         if 'FAIL' in r.stdout or 'FAIL' in r.stderr:
