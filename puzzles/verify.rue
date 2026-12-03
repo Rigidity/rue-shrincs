@@ -1,0 +1,8 @@
+// A standalone SHRINCS verifier, compatible with chialisp-shrincs's `verify.clsp`. Its solution
+// is `(PUBLIC_KEY MESSAGE_HASH SIGNATURE)`, and it returns `()` or raises.
+
+import shrincs::verify_shrincs;
+
+fn main(public_key: Bytes, message_hash: Bytes, signature: Bytes) {
+    verify_shrincs(public_key, message_hash, signature);
+}

@@ -1,0 +1,8 @@
+[compiler]
+version = "0.13.1"
+entrypoint = "puzzles"
+
+[formatter]
+max_width = 100
+indent_width = 4
+single_quote = false

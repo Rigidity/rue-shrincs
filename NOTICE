@@ -1,0 +1,10 @@
+rue-shrincs
+Copyright 2026 Rigidity
+
+This project ports the SHRINCS verifier, test vectors and tooling from
+chialisp-shrincs (https://github.com/bramcohen/chialisp-shrincs) by Bram Cohen,
+licensed under the Apache License, Version 2.0.
+
+reference/shrincs.py is the unmodified upstream SHRINCS reference implementation
+(https://github.com/SHRINCS/shrincs-bip, revision a5891ec5), published under
+CC0-1.0 or MIT.
