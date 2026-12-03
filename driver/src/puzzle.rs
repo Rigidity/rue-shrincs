@@ -23,7 +23,7 @@
 //! use shrincs_driver::puzzle::{p2_shrincs_puzzle_hash, spend_p2_shrincs};
 //!
 //! let (sk, pk) = keygen(&[7u8; 48], TreeShape::Unbalanced, 4)?;
-//! let mut signer = StatefulSigner::new(sk, MemoryCounterStore::default());
+//! let mut signer = StatefulSigner::new(sk, MemoryCounterStore::new(&pk, 0))?;
 //!
 //! let coin = Coin::new(Bytes32::new([1; 32]), p2_shrincs_puzzle_hash(&pk), 1_000);
 //! let mut ctx = SpendContext::new();

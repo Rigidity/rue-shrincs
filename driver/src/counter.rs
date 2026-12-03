@@ -32,6 +32,12 @@ use crate::{sign_stateful, sign_stateless};
 /// failure after reserving burns that counter (it is never handed out again)
 /// rather than risking reuse.
 pub trait CounterStore {
+    /// The public key whose counters this store hands out.
+    ///
+    /// [`StatefulSigner::new`] refuses a store whose key is not the signer's,
+    /// so one key's counters are never used to sign with another key.
+    fn public_key(&self) -> PublicKey;
+
     /// Reserves and returns the next counter.
     ///
     /// Implementations must durably record that the counter is used (advance
@@ -46,21 +52,34 @@ pub trait CounterStore {
     fn next_counter(&self) -> Result<u64>;
 }
 
-/// An in-memory counter store, for tests and ephemeral keys only: its state
-/// does not survive the process.
-#[derive(Debug, Clone, Default)]
+/// An in-memory counter store, for tests only.
+///
+/// Its state does not survive the process, so a key that signs with it and is
+/// later used again (with any store) can reuse a stateful leaf. Never use it
+/// for a key that holds or will hold value; use a [`FileCounterStore`] or your
+/// own durable [`CounterStore`]. It is deliberately not `Clone`: a clone would
+/// hand out the same counters again.
+#[derive(Debug)]
 pub struct MemoryCounterStore {
+    public_key: PublicKey,
     next: u64,
 }
 
 impl MemoryCounterStore {
-    /// A store whose first reservation returns `next`.
-    pub fn new(next: u64) -> Self {
-        Self { next }
+    /// A store for `public_key` whose first reservation returns `next`.
+    pub fn new(public_key: &PublicKey, next: u64) -> Self {
+        Self {
+            public_key: *public_key,
+            next,
+        }
     }
 }
 
 impl CounterStore for MemoryCounterStore {
+    fn public_key(&self) -> PublicKey {
+        self.public_key
+    }
+
     fn reserve(&mut self) -> Result<u64> {
         let counter = self.next;
         self.next = counter.checked_add(1).ok_or(Error::CounterOverflow)?;
@@ -151,11 +170,6 @@ impl FileCounterStore {
         &self.path
     }
 
-    /// The public key the store belongs to.
-    pub fn public_key(&self) -> &PublicKey {
-        &self.public_key
-    }
-
     fn persist(&self, next: u64) -> Result<()> {
         let mut temp_name = self.path.file_name().unwrap_or_default().to_os_string();
         temp_name.push(".tmp");
@@ -174,6 +188,10 @@ impl FileCounterStore {
 }
 
 impl CounterStore for FileCounterStore {
+    fn public_key(&self) -> PublicKey {
+        self.public_key
+    }
+
     fn reserve(&mut self) -> Result<u64> {
         let counter = self.next;
         let next = counter.checked_add(1).ok_or(Error::CounterOverflow)?;
@@ -266,12 +284,19 @@ pub struct StatefulSigner<S> {
 
 impl<S: CounterStore> StatefulSigner<S> {
     /// A signer that falls back to stateless signing when exhausted.
-    pub fn new(secret_key: SecretKey, store: S) -> Self {
-        Self {
+    ///
+    /// Fails with [`Error::StoreKeyMismatch`] if `store` belongs to another
+    /// public key: two keys sharing one store's counters would leave each
+    /// key's own counters untracked.
+    pub fn new(secret_key: SecretKey, store: S) -> Result<Self> {
+        if store.public_key() != secret_key.public_key() {
+            return Err(Error::StoreKeyMismatch);
+        }
+        Ok(Self {
             secret_key,
             store,
             policy: ExhaustionPolicy::default(),
-        }
+        })
     }
 
     /// Sets the exhaustion policy.

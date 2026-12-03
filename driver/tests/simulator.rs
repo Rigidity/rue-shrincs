@@ -132,7 +132,7 @@ fn stateful_and_stateless_spends() {
     let puzzle_hash = p2_shrincs_puzzle_hash(&pk);
 
     // Stateful, through a StatefulSigner.
-    let mut signer = StatefulSigner::new(sk.clone(), MemoryCounterStore::default());
+    let mut signer = StatefulSigner::new(sk.clone(), MemoryCounterStore::new(&pk, 0)).unwrap();
     let coin = sim.new_coin(puzzle_hash, 1_000);
     let mut ctx = SpendContext::new();
     let (conditions, a, b) = outputs(coin.amount);
@@ -150,7 +150,7 @@ fn stateful_and_stateless_spends() {
     assert_eq!(sim.unspent_coins(b, false).len(), 1);
 
     // The deepest leaf of the tree, for the largest stateful signature.
-    let mut signer = StatefulSigner::new(sk.clone(), MemoryCounterStore::new(4));
+    let mut signer = StatefulSigner::new(sk.clone(), MemoryCounterStore::new(&pk, 4)).unwrap();
     let coin = sim.new_coin(puzzle_hash, 2_000);
     let (conditions, _, _) = outputs(coin.amount);
     let coin_spend = spend_p2_shrincs(&mut ctx, coin, &pk, conditions, &mut signer).unwrap();
@@ -183,7 +183,7 @@ fn several_coins_in_one_bundle() {
     let mut sim = Simulator::new();
     let (sk, pk) = key(3, 8);
     let puzzle_hash = p2_shrincs_puzzle_hash(&pk);
-    let mut signer = StatefulSigner::new(sk, MemoryCounterStore::default());
+    let mut signer = StatefulSigner::new(sk, MemoryCounterStore::new(&pk, 0)).unwrap();
     let mut ctx = SpendContext::new();
     let mut spends = Vec::new();
     for amount in [1_000, 1_000, 5_000] {
@@ -392,7 +392,7 @@ fn rejected_spends() {
     assert_rejected(&mut sim, cs, "nil signature");
 
     // None of this spent the coins, and a correct spend still works.
-    let mut signer = StatefulSigner::new(sk, MemoryCounterStore::new(next()));
+    let mut signer = StatefulSigner::new(sk, MemoryCounterStore::new(&pk, next())).unwrap();
     let (conditions, _, _) = outputs(coin.amount);
     let cs = spend_p2_shrincs(&mut ctx, coin, &pk, conditions, &mut signer).unwrap();
     spend_and_check(&mut sim, cs, "after the rejected spends");
