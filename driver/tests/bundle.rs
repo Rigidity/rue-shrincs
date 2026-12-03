@@ -13,7 +13,8 @@ use chia_sdk_test::Simulator;
 use chia_sdk_types::Conditions;
 use clvm_utils::tree_hash_atom;
 use shrincs_driver::puzzle::{
-    P2ShrincsError, p2_shrincs_puzzle_hash, spend_p2_shrincs, spend_p2_shrincs_coins,
+    BUNDLE_NONCE_DOMAIN, P2ShrincsError, SPEND_MESSAGE_DOMAIN, p2_shrincs_puzzle_hash,
+    spend_p2_shrincs, spend_p2_shrincs_coins,
 };
 use shrincs_driver::{
     CounterStore, MemoryCounterStore as Store, PublicKey, SecretKey, StatefulSigner, TreeShape,
@@ -272,4 +273,12 @@ fn bad_bundles_are_refused_before_signing() {
         Err(P2ShrincsError::KeyMismatch)
     ));
     assert_eq!(wrong.store().next_counter().unwrap(), 0);
+}
+
+/// The nonce and spend message domains are distinct, and neither extends the
+/// other, so a nonce preimage never parses as a spend message preimage.
+#[test]
+fn nonce_domain_is_not_a_prefix_of_the_message_domain() {
+    assert!(!BUNDLE_NONCE_DOMAIN.starts_with(SPEND_MESSAGE_DOMAIN));
+    assert!(!SPEND_MESSAGE_DOMAIN.starts_with(BUNDLE_NONCE_DOMAIN));
 }

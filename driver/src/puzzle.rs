@@ -140,7 +140,11 @@ pub const VERIFY_PUZZLE_HASH: TreeHash = TreeHash::new(decode_hex(VERIFY_HASH_HE
 
 /// The domain separator [`spend_p2_shrincs_coins`] prefixes to the nonce that
 /// links a bundle's spends.
-pub const BUNDLE_NONCE_DOMAIN: &[u8] = b"chia-shrincs-p2-v1-bundle";
+///
+/// Neither this nor [`SPEND_MESSAGE_DOMAIN`] is a prefix of the other, so no
+/// nonce preimage can be read as a spend message preimage or the other way
+/// round.
+pub const BUNDLE_NONCE_DOMAIN: &[u8] = b"chia-shrincs-bundle-v1";
 
 /// The domain separator the puzzle prefixes to every signed message.
 pub const SPEND_MESSAGE_DOMAIN: &[u8] = b"chia-shrincs-p2-v1";
