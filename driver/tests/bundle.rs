@@ -12,7 +12,8 @@ use chia_protocol::{Bytes32, Coin, CoinSpend, Program, SpendBundle};
 use chia_puzzle_types::Memos;
 use chia_sdk_driver::SpendContext;
 use chia_sdk_test::Simulator;
-use chia_sdk_types::{Conditions, TESTNET11_CONSTANTS, announcement_id};
+use chia_sdk_types::conditions::{MeltSingleton, RunCatTail};
+use chia_sdk_types::{Condition, Conditions, TESTNET11_CONSTANTS, announcement_id};
 use clvm_traits::{FromClvm, ToClvm};
 use clvm_utils::tree_hash_atom;
 use clvmr::{Allocator, NodePtr};
@@ -443,4 +444,65 @@ fn bundle_size_is_limited_to_what_the_mempool_accepts() {
         conditions.cost
     );
     assert!(conditions.cost <= MAX_BUNDLE_COST);
+}
+
+/// A `CREATE_COIN` or `RESERVE_FEE` whose amount the balance check can't
+/// count (a melt or TAIL condition with amount -113, or a malformed
+/// condition built as `Condition::Other`) is refused before signing. A
+/// well-formed `CREATE_COIN` built as `Condition::Other` counts as usual.
+#[test]
+fn uncountable_value_conditions_are_refused() {
+    let (sk, pk) = key(12);
+    let puzzle_hash = p2_shrincs_puzzle_hash(&pk);
+    let mut ctx = SpendContext::new();
+    let mut signer = new_signer(&sk, &pk);
+    let coin = Coin::new(Bytes32::new([1; 32]), puzzle_hash, 1_000);
+
+    let raw = |ctx: &mut SpendContext, opcode: &[u8], args: &[&[u8]]| {
+        let mut list = NodePtr::NIL;
+        for arg in args.iter().rev() {
+            let atom = ctx.new_atom(arg).unwrap();
+            list = ctx.new_pair(atom, list).unwrap();
+        }
+        let opcode = ctx.new_atom(opcode).unwrap();
+        Condition::Other(ctx.new_pair(opcode, list).unwrap())
+    };
+    let tail = ctx.new_atom(&[1]).unwrap();
+    let cases = [
+        (pay(1_000).with(MeltSingleton::default()), 1, 51),
+        (pay(1_000).with(RunCatTail::new(tail, NodePtr::NIL)), 1, 51),
+        // A negative amount, an amount too large for a u64, and a missing one.
+        (
+            pay(1_000).with(raw(&mut ctx, &[51], &[&DEST.to_bytes(), &[0xFB]])),
+            1,
+            51,
+        ),
+        (
+            pay(1_000).with(raw(&mut ctx, &[51], &[&DEST.to_bytes(), &[1; 9]])),
+            1,
+            51,
+        ),
+        (
+            Conditions::new()
+                .with(raw(&mut ctx, &[52], &[]))
+                .create_coin(DEST, 1_000, Memos::None),
+            0,
+            52,
+        ),
+    ];
+    for (conditions, index, opcode) in cases {
+        assert!(matches!(
+            spend_p2_shrincs_coins(&mut ctx, &[coin], &pk, conditions, 0, &mut signer),
+            Err(P2ShrincsError::UncheckedValueCondition { index: i, opcode: o })
+                if i == index && o == opcode
+        ));
+    }
+    assert_eq!(signer.store().next_counter().unwrap(), 0);
+
+    // A well-formed CREATE_COIN built by hand counts toward the balance.
+    let create = raw(&mut ctx, &[51], &[&DEST.to_bytes(), &[0x01, 0xF4]]);
+    let conditions = pay(500).with(create);
+    let spends =
+        spend_p2_shrincs_coins(&mut ctx, &[coin], &pk, conditions, 0, &mut signer).unwrap();
+    assert_eq!(spends.len(), 1);
 }

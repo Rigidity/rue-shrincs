@@ -83,7 +83,7 @@ use clvm_utils::{ToTreeHash, TreeHash};
 use clvmr::cost::Cost;
 use clvmr::error::EvalErr;
 use clvmr::serde::node_from_bytes;
-use clvmr::{Allocator, ChiaDialect, ClvmFlags, MEMPOOL_MODE, NodePtr, run_program};
+use clvmr::{Allocator, ChiaDialect, ClvmFlags, MEMPOOL_MODE, NodePtr, SExp, run_program};
 use sha2::{Digest, Sha256};
 
 use crate::counter::{CounterStore, StatefulSigner, StatelessRandomness};
@@ -269,6 +269,22 @@ pub enum P2ShrincsError {
     /// [`spend_p2_shrincs_coins`] was given the same coin twice.
     #[error("coin {0} is listed more than once")]
     DuplicateCoin(Bytes32),
+    /// A `CREATE_COIN` or `RESERVE_FEE` condition in the conditions passed to
+    /// [`spend_p2_shrincs_coins`] has no amount the driver can count, such as
+    /// [`Condition::MeltSingleton`] or [`Condition::RunCatTail`] (a
+    /// `CREATE_COIN` of -113, which only a singleton or CAT layer handles) or
+    /// a malformed condition built as [`Condition::Other`]. Such a bundle
+    /// would fail on chain after using up counters, so it is refused before
+    /// signing.
+    #[error(
+        "condition {index} has opcode {opcode} (CREATE_COIN or RESERVE_FEE), but its amount can't be counted"
+    )]
+    UncheckedValueCondition {
+        /// The condition's position in the conditions.
+        index: usize,
+        /// Its opcode, 51 or 52.
+        opcode: u8,
+    },
     /// The outputs and fee don't add up to the value of the coins being spent,
     /// so value would be left for anyone to claim (or the bundle would try to
     /// spend value it doesn't have).
@@ -505,6 +521,44 @@ pub fn bundle_nonce(coin_ids: &[Bytes32], conditions_hash: Bytes32, fee: u64) ->
     Bytes32::new(hasher.finalize().into())
 }
 
+/// The total `CREATE_COIN` and `RESERVE_FEE` amounts of an allocated list of
+/// conditions, reading each condition as consensus does: by its exact opcode
+/// atom. A condition with opcode 51 or 52 whose amount can't be read as a
+/// `u64` (such as [`Condition::MeltSingleton`] or [`Condition::RunCatTail`],
+/// a `CREATE_COIN` of -113, or a malformed condition built as
+/// [`Condition::Other`]) is refused, since the value it moves can't be
+/// checked.
+fn conditions_value(allocator: &Allocator, list: NodePtr) -> Result<u128, P2ShrincsError> {
+    let items = Vec::<NodePtr>::from_clvm(allocator, list).map_err(DriverError::from)?;
+    let mut total = 0;
+    for (index, item) in items.into_iter().enumerate() {
+        let SExp::Pair(opcode, _) = allocator.sexp(item) else {
+            continue;
+        };
+        let opcode = match allocator.sexp(opcode) {
+            SExp::Atom => match allocator.atom(opcode).as_ref() {
+                &[opcode @ (CREATE_COIN | RESERVE_FEE)] => opcode,
+                _ => continue,
+            },
+            SExp::Pair(..) => continue,
+        };
+        total += match Condition::<NodePtr>::from_clvm(allocator, item) {
+            Ok(Condition::CreateCoin(create)) if opcode == CREATE_COIN => u128::from(create.amount),
+            Ok(Condition::ReserveFee(reserve)) if opcode == RESERVE_FEE => {
+                u128::from(reserve.amount)
+            }
+            _ => return Err(P2ShrincsError::UncheckedValueCondition { index, opcode }),
+        };
+    }
+    Ok(total)
+}
+
+/// The `CREATE_COIN` opcode.
+const CREATE_COIN: u8 = 51;
+
+/// The `RESERVE_FEE` opcode.
+const RESERVE_FEE: u8 = 52;
+
 /// Spends one or more `p2_shrincs` coins locked to `public_key` as one bundle
 /// that pays out `conditions` and `fee`, with no value left for anyone else to
 /// claim. Returns one [`CoinSpend`] per coin, in the order of `coins`; submit
@@ -516,7 +570,10 @@ pub fn bundle_nonce(coin_ids: &[Bytes32], conditions_hash: Bytes32, fee: u64) ->
 ///
 /// - **Value.** The `CREATE_COIN` and `RESERVE_FEE` amounts in `conditions`,
 ///   plus `fee`, must add up to exactly the coins' total value, or the call
-///   fails with [`P2ShrincsError::UnbalancedValue`]. With the fee reserved,
+///   fails with [`P2ShrincsError::UnbalancedValue`]. A `CREATE_COIN` or
+///   `RESERVE_FEE` whose amount can't be counted (a melt or TAIL condition
+///   with amount -113, or a malformed one) fails with
+///   [`P2ShrincsError::UncheckedValueCondition`]. With the fee reserved,
 ///   no coin an attacker adds to the bundle can take any of it: the bundle's
 ///   fee would drop below the reserve.
 /// - **Linking.** With more than one coin, every coin's signed conditions
@@ -574,21 +631,13 @@ pub fn spend_p2_shrincs_coins<S: SpendSigner + ?Sized>(
     }
     signer.check_capacity(coins.len())?;
 
+    let conditions_ptr = ctx.alloc(&conditions)?;
     let input: u128 = coins.iter().map(|coin| u128::from(coin.amount)).sum();
-    let output: u128 = conditions
-        .iter()
-        .map(|condition| match condition {
-            Condition::CreateCoin(create) => u128::from(create.amount),
-            Condition::ReserveFee(reserve) => u128::from(reserve.amount),
-            _ => 0,
-        })
-        .sum::<u128>()
-        + u128::from(fee);
+    let output = conditions_value(ctx, conditions_ptr)? + u128::from(fee);
     if input != output {
         return Err(P2ShrincsError::UnbalancedValue { input, output });
     }
 
-    let conditions_ptr = ctx.alloc(&conditions)?;
     let nonce = bundle_nonce(&coin_ids, ctx.tree_hash(conditions_ptr).into(), fee);
     let mut first = Some(conditions);
     let mut coin_spends = Vec::with_capacity(coins.len());
