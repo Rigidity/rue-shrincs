@@ -185,6 +185,30 @@ impl<S: CounterStore> StatefulSigner<S> {
         Ok(capacity.saturating_sub(self.store.next_counter()?))
     }
 
+    /// Checks that `signatures` more signatures can be made under the
+    /// signer's [`ExhaustionPolicy`], without reserving anything: with
+    /// [`ExhaustionPolicy::Error`], fails with [`Error::NotEnoughCounters`]
+    /// if fewer stateful counters remain; with
+    /// [`ExhaustionPolicy::FallBackToStateless`], always succeeds.
+    ///
+    /// Call it before a batch of signatures that must all succeed, so that a
+    /// shortfall burns no counters. It reads the store once, so another
+    /// holder of the store reserving counters in between can still make a
+    /// later [`sign`](Self::sign) fail.
+    pub fn check_capacity(&self, signatures: u64) -> Result<()> {
+        if self.policy == ExhaustionPolicy::FallBackToStateless {
+            return Ok(());
+        }
+        let remaining = self.remaining_stateful()?;
+        if signatures > remaining {
+            return Err(Error::NotEnoughCounters {
+                needed: signatures,
+                remaining,
+            });
+        }
+        Ok(())
+    }
+
     /// Signs `message` under `ctx`. Reserves the next counter and signs
     /// statefully while counters remain; afterwards follows the
     /// [`ExhaustionPolicy`], signing statelessly with the signer's

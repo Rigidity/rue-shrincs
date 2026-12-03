@@ -6,21 +6,24 @@
 #![cfg(feature = "chia")]
 
 use chia_bls::Signature as BlsSignature;
+use chia_consensus::flags::{ConsensusFlags, MEMPOOL_MODE};
+use chia_consensus::spendbundle_conditions::run_spendbundle;
 use chia_protocol::{Bytes32, Coin, CoinSpend, Program, SpendBundle};
 use chia_puzzle_types::Memos;
 use chia_sdk_driver::SpendContext;
 use chia_sdk_test::Simulator;
-use chia_sdk_types::{Conditions, announcement_id};
+use chia_sdk_types::{Conditions, TESTNET11_CONSTANTS, announcement_id};
 use clvm_traits::{FromClvm, ToClvm};
 use clvm_utils::tree_hash_atom;
 use clvmr::{Allocator, NodePtr};
 use shrincs_driver::puzzle::{
-    BUNDLE_NONCE_DOMAIN, P2ShrincsError, P2ShrincsSolution, SPEND_MESSAGE_DOMAIN, bundle_nonce,
-    p2_shrincs_puzzle_hash, spend_p2_shrincs, spend_p2_shrincs_coins,
+    BUNDLE_NONCE_DOMAIN, MAX_BLOCK_COST, MAX_BUNDLE_COINS, MAX_BUNDLE_COST, P2ShrincsError,
+    P2ShrincsSolution, SPEND_MESSAGE_DOMAIN, StatelessSigner, bundle_nonce, p2_shrincs_puzzle_hash,
+    spend_p2_shrincs, spend_p2_shrincs_coins,
 };
 use shrincs_driver::{
-    CounterStore, MemoryCounterStore as Store, PublicKey, SecretKey, StatefulSigner, TreeShape,
-    keygen,
+    CounterStore, Error, ExhaustionPolicy, MemoryCounterStore as Store, PublicKey, SecretKey,
+    StatefulSigner, TreeShape, keygen,
 };
 
 const DEST: Bytes32 = Bytes32::new([0xDD; 32]);
@@ -356,4 +359,88 @@ fn delegated_solution_is_malleable() {
         .sum();
     assert_eq!(paid, 2_000);
     assert_eq!(attacker_balance(&sim), 0);
+}
+
+/// With `ExhaustionPolicy::Error`, a bundle with more coins than counters
+/// left fails before signing anything, so no counter is burned; one that
+/// fits still signs.
+#[test]
+fn too_few_counters_fail_before_signing() {
+    let (sk, pk) = keygen(&[10; 48], TreeShape::Unbalanced, 2).unwrap();
+    let puzzle_hash = p2_shrincs_puzzle_hash(&pk);
+    let mut signer = new_signer(&sk, &pk).with_policy(ExhaustionPolicy::Error);
+    let capacity = signer.remaining_stateful().unwrap();
+    assert!(capacity >= 2);
+    let mut ctx = SpendContext::new();
+    let coins: Vec<Coin> = (0..=capacity)
+        .map(|i| Coin::new(Bytes32::new([i as u8 + 1; 32]), puzzle_hash, 1))
+        .collect();
+
+    let result = spend_p2_shrincs_coins(&mut ctx, &coins, &pk, pay(capacity + 1), 0, &mut signer);
+    assert!(matches!(
+        result,
+        Err(P2ShrincsError::Shrincs(Error::NotEnoughCounters { needed, remaining }))
+            if needed == capacity + 1 && remaining == capacity
+    ));
+    assert_eq!(signer.store().next_counter().unwrap(), 0);
+
+    let coins = &coins[..capacity as usize];
+    let spends =
+        spend_p2_shrincs_coins(&mut ctx, coins, &pk, pay(capacity), 0, &mut signer).unwrap();
+    assert_eq!(spends.len() as u64, capacity);
+    assert_eq!(signer.remaining_stateful().unwrap(), 0);
+
+    // Falling back to stateless signatures, an exhausted signer can sign any
+    // number.
+    let mut signer = signer.with_policy(ExhaustionPolicy::FallBackToStateless);
+    let spends =
+        spend_p2_shrincs_coins(&mut ctx, &coins[..2], &pk, pay(2), 0, &mut signer).unwrap();
+    assert_eq!(spends.len(), 2);
+}
+
+/// More than `MAX_BUNDLE_COINS` coins are refused before signing, and a
+/// bundle of `MAX_BUNDLE_COINS` stateless spends (the costliest kind) with a
+/// few outputs fits the mempool's per-bundle cost limit.
+#[test]
+fn bundle_size_is_limited_to_what_the_mempool_accepts() {
+    let (sk, pk) = key(11);
+    let puzzle_hash = p2_shrincs_puzzle_hash(&pk);
+    let mut ctx = SpendContext::new();
+    let coins: Vec<Coin> = (0..=MAX_BUNDLE_COINS)
+        .map(|i| Coin::new(Bytes32::new([i as u8 + 1; 32]), puzzle_hash, 1_000))
+        .collect();
+    let total = 1_000 * MAX_BUNDLE_COINS as u64;
+    let outputs = || {
+        (0..4u8).fold(Conditions::new(), |c, i| {
+            c.create_coin(Bytes32::new([i; 32]), total / 4 - 25, Memos::None)
+        })
+    };
+
+    let mut signer = new_signer(&sk, &pk);
+    assert!(matches!(
+        spend_p2_shrincs_coins(&mut ctx, &coins, &pk, outputs(), 100, &mut signer),
+        Err(P2ShrincsError::TooManyCoins { count, max: MAX_BUNDLE_COINS })
+            if count == MAX_BUNDLE_COINS + 1
+    ));
+    assert_eq!(signer.store().next_counter().unwrap(), 0);
+
+    let mut signer = StatelessSigner::new(&sk);
+    let coins = &coins[..MAX_BUNDLE_COINS];
+    let spends = spend_p2_shrincs_coins(&mut ctx, coins, &pk, outputs(), 100, &mut signer).unwrap();
+    let bundle = SpendBundle::new(spends, BlsSignature::default());
+    let mut a = Allocator::new();
+    let (conditions, _) = run_spendbundle(
+        &mut a,
+        &bundle,
+        MAX_BLOCK_COST,
+        MEMPOOL_MODE | ConsensusFlags::LIMITS,
+        &TESTNET11_CONSTANTS,
+        None,
+    )
+    .unwrap();
+    println!(
+        "{MAX_BUNDLE_COINS} stateless spends: cost {} of {MAX_BUNDLE_COST}",
+        conditions.cost
+    );
+    assert!(conditions.cost <= MAX_BUNDLE_COST);
 }

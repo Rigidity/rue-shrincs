@@ -46,6 +46,16 @@ pub enum Error {
         capacity: u64,
     },
 
+    /// A [`crate::StatefulSigner`] set to [`crate::ExhaustionPolicy::Error`]
+    /// was asked for more signatures than it has stateful counters left.
+    #[error("{needed} stateful signatures are needed, but only {remaining} counters remain")]
+    NotEnoughCounters {
+        /// The number of signatures requested.
+        needed: u64,
+        /// The number of stateful counters left.
+        remaining: u64,
+    },
+
     /// No WOTS+C grinding counter in `0..2**16` worked (practically impossible).
     #[error("no WOTS+C grinding counter produced a constant-sum digest")]
     GrindingFailed,

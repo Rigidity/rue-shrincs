@@ -156,6 +156,22 @@ pub const SPEND_MESSAGE_DOMAIN: &[u8] = b"chia-shrincs-p2-v1";
 /// The cost limit [`run_verifier`] uses: the maximum cost of a block.
 pub const MAX_BLOCK_COST: Cost = 11_000_000_000;
 
+/// The largest cost the mempool accepts for one spend bundle: half a block,
+/// as in chia-blockchain's `MempoolManager` (`max_tx_clvm_cost =
+/// MAX_BLOCK_COST_CLVM // 2`) and chia-wallet-sdk's simulator.
+pub const MAX_BUNDLE_COST: Cost = MAX_BLOCK_COST / 2;
+
+/// The most coins [`spend_p2_shrincs_coins`] spends in one bundle.
+///
+/// A stateless spend in a linked bundle costs about 110M in mempool mode
+/// (5.2M to run, plus 12,000 per byte for a 5,777-byte signature, the puzzle
+/// reveal and the ring's announcement conditions), and a stateful spend less,
+/// so [`MAX_BUNDLE_COST`] fits about 50 of them. 40 coins cost about 4.4B,
+/// leaving about 1.1B for the outputs' own conditions (a `CREATE_COIN` costs
+/// 1.8M plus 12,000 per byte), but enough of them can still push a bundle
+/// over the limit.
+pub const MAX_BUNDLE_COINS: usize = 40;
+
 /// The CLVM flags [`run_verifier`] uses: mempool mode plus the operand size
 /// limits blocks enforce today.
 pub const VERIFIER_FLAGS: ClvmFlags = MEMPOOL_MODE.union(ClvmFlags::LIMITS);
@@ -241,6 +257,15 @@ pub enum P2ShrincsError {
     /// [`spend_p2_shrincs_coins`] was given no coins.
     #[error("no coins to spend")]
     NoCoins,
+    /// [`spend_p2_shrincs_coins`] was given more than [`MAX_BUNDLE_COINS`]
+    /// coins, so the bundle could exceed the mempool's cost limit.
+    #[error("{count} coins is more than the {max} one bundle can spend")]
+    TooManyCoins {
+        /// The number of coins given.
+        count: usize,
+        /// [`MAX_BUNDLE_COINS`].
+        max: usize,
+    },
     /// [`spend_p2_shrincs_coins`] was given the same coin twice.
     #[error("coin {0} is listed more than once")]
     DuplicateCoin(Bytes32),
@@ -279,6 +304,15 @@ pub trait SpendSigner {
 
     /// Signs a [`spend_message`].
     fn sign_spend_message(&mut self, message: &[u8; 32]) -> crate::Result<Signature>;
+
+    /// Checks, without signing, that `signatures` more signatures can be
+    /// made, so that [`spend_p2_shrincs_coins`] can fail before a bundle is
+    /// partly signed. The default accepts any number; override it for a
+    /// signer that can run out.
+    fn check_capacity(&self, signatures: usize) -> crate::Result<()> {
+        let _ = signatures;
+        Ok(())
+    }
 }
 
 /// Signs statefully while counters remain, then follows the signer's
@@ -291,6 +325,10 @@ impl<S: CounterStore> SpendSigner for StatefulSigner<S> {
 
     fn sign_spend_message(&mut self, message: &[u8; 32]) -> crate::Result<Signature> {
         self.sign(message, b"")
+    }
+
+    fn check_capacity(&self, signatures: usize) -> crate::Result<()> {
+        StatefulSigner::check_capacity(self, signatures as u64)
     }
 }
 
@@ -495,9 +533,13 @@ pub fn bundle_nonce(coin_ids: &[Bytes32], conditions_hash: Bytes32, fee: u64) ->
 ///   next coin is spent somehow, an attacker can combine a coin that melts in
 ///   one bundle with the next coin's spend from another and claim the value.
 ///
-/// Everything is checked before anything is signed: the coins must be
-/// distinct and locked to `public_key`, and the signer must hold it. Each coin
-/// then takes one signature, so a [`StatefulSigner`] uses one stateful counter
+/// Everything is checked before anything is signed: there must be at most
+/// [`MAX_BUNDLE_COINS`] coins, distinct and locked to `public_key`; the signer
+/// must hold that key and, by [`SpendSigner::check_capacity`], be able to make
+/// one signature per coin (so a [`StatefulSigner`] set to
+/// [`ExhaustionPolicy::Error`](crate::ExhaustionPolicy::Error) with too few
+/// counters left fails with [`crate::Error::NotEnoughCounters`] and burns
+/// none). Each coin then takes one signature, so a [`StatefulSigner`] uses one stateful counter
 /// per coin, whether or not the bundle is broadcast. Don't sign two different
 /// bundles over the same coins unless you're sure the first can never be
 /// confirmed: either may then be confirmed (though never a mix of the two).
@@ -512,6 +554,12 @@ pub fn spend_p2_shrincs_coins<S: SpendSigner + ?Sized>(
     if coins.is_empty() {
         return Err(P2ShrincsError::NoCoins);
     }
+    if coins.len() > MAX_BUNDLE_COINS {
+        return Err(P2ShrincsError::TooManyCoins {
+            count: coins.len(),
+            max: MAX_BUNDLE_COINS,
+        });
+    }
     let coin_ids: Vec<Bytes32> = coins.iter().map(Coin::coin_id).collect();
     for (i, coin_id) in coin_ids.iter().enumerate() {
         if coin_ids[..i].contains(coin_id) {
@@ -524,6 +572,7 @@ pub fn spend_p2_shrincs_coins<S: SpendSigner + ?Sized>(
     if signer.public_key() != *public_key {
         return Err(P2ShrincsError::KeyMismatch);
     }
+    signer.check_capacity(coins.len())?;
 
     let input: u128 = coins.iter().map(|coin| u128::from(coin.amount)).sum();
     let output: u128 = conditions
