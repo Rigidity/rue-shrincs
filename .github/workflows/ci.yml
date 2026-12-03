@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  # The Rue compiler that the committed puzzles were built with (xch-dev/rue main, 0.13.1).
+  RUE_REV: 2a5ae017a1507dd75c092e0deb9aadf647f240f4
+
+jobs:
+  puzzles:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/rue
+          key: rue-${{ env.RUE_REV }}
+      - name: Install Rue
+        run: command -v rue || cargo install rue-cli --git https://github.com/xch-dev/rue --rev "$RUE_REV" --locked
+      - name: Check formatting
+        run: rue fmt puzzles --check
+      - name: Run Rue tests
+        run: rue test
+      - name: Check the generated tests are up to date
+        run: python3 scripts/gen_rue_tests.py && git diff --exit-code puzzles/tests
+      - name: Check the committed builds are up to date
+        run: rue build --all --hash && git diff --exit-code build
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run the chialisp-shrincs test suite against the Rue build
+        run: |
+          pip install clvm_tools_rs chia_rs
+          python3 tests/test_chialisp_compat.py
+
+  driver:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --release

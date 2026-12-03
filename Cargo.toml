@@ -1,0 +1,12 @@
+[workspace]
+members = ["driver"]
+resolver = "3"
+
+# Signing builds thousands of hash-based leaves per signature, which is slow
+# unoptimized. Optimize dependencies (sha2) in dev builds and the crate itself
+# in test builds so `cargo test` stays fast.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.test]
+opt-level = 3
