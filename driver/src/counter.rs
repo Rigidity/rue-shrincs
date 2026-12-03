@@ -21,7 +21,7 @@ use crate::{sign_stateful, sign_stateless};
 /// - Never copy a key and its counter file to two machines, and never point two
 ///   stores (or a store and manual [`crate::sign_stateful`] calls) at one key.
 /// - Never create a new store for a key that has already signed statefully;
-///   [`FileCounterStore::create`] refuses to replace an existing file, but it
+///   [`FileCounterStore::create`](crate::FileCounterStore::create) refuses to replace an existing file, but it
 ///   cannot know about a file that was deleted.
 ///
 /// A reservation is persisted before the signature is produced, so a crash or
@@ -52,7 +52,7 @@ pub trait CounterStore {
 ///
 /// Its state does not survive the process, so a key that signs with it and is
 /// later used again (with any store) can reuse a stateful leaf. Never use it
-/// for a key that holds or will hold value; use a [`FileCounterStore`] or your
+/// for a key that holds or will hold value; use a [`FileCounterStore`](crate::FileCounterStore) or your
 /// own durable [`CounterStore`]. It is deliberately not `Clone`: a clone would
 /// hand out the same counters again.
 #[derive(Debug)]
