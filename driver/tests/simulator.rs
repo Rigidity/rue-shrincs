@@ -19,8 +19,8 @@ use shrincs_driver::puzzle::{
     spend_p2_shrincs,
 };
 use shrincs_driver::{
-    MemoryCounterStore, PublicKey, SecretKey, StatefulSigner, TreeShape, keygen, sign_stateful,
-    sign_stateless,
+    CounterStore, MemoryCounterStore, PublicKey, SecretKey, StatefulSigner, TreeShape, keygen,
+    sign_stateful, sign_stateless,
 };
 
 /// Every spend here must cost less than this (the whole spend bundle,
@@ -233,6 +233,25 @@ fn wrong_signer_is_refused_by_the_driver() {
         spend_p2_shrincs(&mut ctx, coin, &pk, Conditions::new(), &mut signer),
         Err(P2ShrincsError::KeyMismatch)
     ));
+}
+
+#[test]
+fn wrong_coin_is_refused_before_a_counter_is_used() {
+    let (sk, pk) = key(4, 2);
+    let (_, other_pk) = key(5, 2);
+    let mut ctx = SpendContext::new();
+    let mut signer = StatefulSigner::new(sk, MemoryCounterStore::new(&pk, 0)).unwrap();
+    // A coin locked to another key, and one that isn't a p2_shrincs coin.
+    for puzzle_hash in [p2_shrincs_puzzle_hash(&other_pk), Bytes32::new([7; 32])] {
+        let coin = Coin::new(Bytes32::default(), puzzle_hash, 1);
+        let result = spend_p2_shrincs(&mut ctx, coin, &pk, Conditions::new(), &mut signer);
+        assert!(matches!(
+            result,
+            Err(P2ShrincsError::PuzzleHashMismatch { expected, actual })
+                if expected == p2_shrincs_puzzle_hash(&pk) && actual == puzzle_hash
+        ));
+    }
+    assert_eq!(signer.store().next_counter().unwrap(), 0);
 }
 
 /// The pieces of a spend that the negative tests tamper with.

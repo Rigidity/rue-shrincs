@@ -19,19 +19,30 @@
 //! use chia_protocol::{Bytes32, Coin};
 //! use chia_sdk_driver::SpendContext;
 //! use chia_sdk_types::Conditions;
-//! use shrincs_driver::{MemoryCounterStore, StatefulSigner, TreeShape, keygen};
+//! use shrincs_driver::{StatefulSigner, TreeShape, keygen};
 //! use shrincs_driver::puzzle::{p2_shrincs_puzzle_hash, spend_p2_shrincs};
 //!
-//! let (sk, pk) = keygen(&[7u8; 48], TreeShape::Unbalanced, 4)?;
-//! let mut signer = StatefulSigner::new(sk, MemoryCounterStore::new(&pk, 0))?;
+//! let (sk, pk) = keygen(&[7u8; 48], TreeShape::Unbalanced, 4)?; // seed from a CSPRNG
+//!
+//! // Keep the counter store with the key for as long as the key is used: it
+//! // records which stateful leaves have signed. Create it once, when the key
+//! // is generated, and `StatefulSigner::open` it afterwards.
+//! let dir = tempfile::tempdir()?;
+//! let mut signer = StatefulSigner::create(sk, dir.path().join("key.counter"))?;
 //!
 //! let coin = Coin::new(Bytes32::new([1; 32]), p2_shrincs_puzzle_hash(&pk), 1_000);
 //! let mut ctx = SpendContext::new();
-//! let conditions = Conditions::new().create_coin(Bytes32::new([2; 32]), 1_000, ctx.hint(Bytes32::new([2; 32]))?);
+//! let recipient = Bytes32::new([2; 32]);
+//! // Every mojo of the coin goes to an output, so nothing is left unclaimed.
+//! let conditions = Conditions::new().create_coin(recipient, 1_000, ctx.hint(recipient)?);
 //! let coin_spend = spend_p2_shrincs(&mut ctx, coin, &pk, conditions, &mut signer)?;
 //! assert_eq!(coin_spend.coin, coin);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! [`MemoryCounterStore`](crate::MemoryCounterStore) is for tests only: its
+//! counters are lost when the process exits, so a key signed with it can reuse
+//! a stateful leaf later.
 
 use std::borrow::Cow;
 
@@ -171,6 +182,7 @@ pub fn spend_message(delegated_puzzle_hash: Bytes32, coin_id: Bytes32) -> [u8; 3
 
 /// Errors from building a `p2_shrincs` spend.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum P2ShrincsError {
     /// Allocating or serializing CLVM failed.
     #[error(transparent)]
@@ -181,6 +193,26 @@ pub enum P2ShrincsError {
     /// The signer's key is not the key the coin is locked to.
     #[error("the signer's public key does not match the coin's public key")]
     KeyMismatch,
+    /// The coin is not a `p2_shrincs` coin locked to the given public key.
+    #[error("coin puzzle hash {actual} is not the p2_shrincs puzzle hash {expected} of the key")]
+    PuzzleHashMismatch {
+        /// The `p2_shrincs` puzzle hash of the public key.
+        expected: Bytes32,
+        /// The coin's puzzle hash.
+        actual: Bytes32,
+    },
+}
+
+/// Checks that `coin` is locked to `public_key`, before anything is signed.
+fn check_puzzle_hash(coin: &Coin, public_key: &PublicKey) -> Result<(), P2ShrincsError> {
+    let expected = p2_shrincs_puzzle_hash(public_key);
+    if coin.puzzle_hash != expected {
+        return Err(P2ShrincsError::PuzzleHashMismatch {
+            expected,
+            actual: coin.puzzle_hash,
+        });
+    }
+    Ok(())
 }
 
 /// Something that signs `p2_shrincs` spend messages (always with an empty
@@ -334,6 +366,10 @@ impl ToTreeHash for P2ShrincsLayer {
 /// [`SpendContext::insert`] or put it in a spend bundle yourself. Each call
 /// with a [`StatefulSigner`] uses up a stateful counter, even if the spend is
 /// never broadcast.
+///
+/// Fails with [`P2ShrincsError::PuzzleHashMismatch`] if `coin` is not locked
+/// to `public_key`, and with [`P2ShrincsError::KeyMismatch`] if the signer
+/// holds another key, in both cases before a counter is used.
 pub fn spend_p2_shrincs<S: SpendSigner + ?Sized>(
     ctx: &mut SpendContext,
     coin: Coin,
@@ -341,6 +377,7 @@ pub fn spend_p2_shrincs<S: SpendSigner + ?Sized>(
     conditions: Conditions,
     signer: &mut S,
 ) -> Result<CoinSpend, P2ShrincsError> {
+    check_puzzle_hash(&coin, public_key)?;
     let delegated = ctx.delegated_spend(conditions)?;
     let spend =
         P2ShrincsLayer::new(*public_key).delegated_spend(ctx, coin.coin_id(), delegated, signer)?;
