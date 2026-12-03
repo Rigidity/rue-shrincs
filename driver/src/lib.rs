@@ -44,6 +44,8 @@ mod error;
 mod hash;
 mod keys;
 mod params;
+#[cfg(feature = "chia")]
+pub mod puzzle;
 mod signature;
 mod stateful;
 mod stateless;

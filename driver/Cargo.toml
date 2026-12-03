@@ -9,12 +9,36 @@ publish = false
 [lib]
 name = "shrincs_driver"
 
+[features]
+default = ["chia"]
+# The p2_shrincs puzzle, its spend driver and a CLVM runner for the verifier.
+chia = [
+    "dep:chia-protocol",
+    "dep:chia-sdk-driver",
+    "dep:chia-sdk-types",
+    "dep:clvm-traits",
+    "dep:clvm-utils",
+    "dep:clvmr",
+]
+
 [dependencies]
 hex = "0.4.3"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
 zeroize = { version = "1.9.2", features = ["derive"] }
 
+# The versions chia-wallet-sdk 0.39 is built on, so the types are shared with it.
+chia-protocol = { version = "0.54.0", optional = true }
+chia-sdk-driver = { version = "0.39.0", optional = true }
+chia-sdk-types = { version = "0.39.0", optional = true }
+clvm-traits = { version = "0.54.0", features = ["derive"], optional = true }
+clvm-utils = { version = "0.54.0", optional = true }
+clvmr = { version = "0.22.0", optional = true }
+
 [dev-dependencies]
+chia-bls = "0.54.0"
+chia-consensus = "0.54.0"
+chia-puzzle-types = "0.54.0"
+chia-sdk-test = "0.39.0"
 serde_json = "1.0.154"
 tempfile = "3.27.0"
