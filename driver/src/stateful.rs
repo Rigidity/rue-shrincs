@@ -11,19 +11,22 @@ use crate::params::{
 };
 use crate::stateless::climb;
 
+/// Hashes `node` `steps` times along a chain. The values below the end of a
+/// chain are secret when signing, so the working copy is wiped.
 fn wots_c_chain(
     ctx: &Ctx,
-    mut node: Node,
+    node: &Node,
     start: u32,
     steps: u32,
     height: u8,
     index: u64,
     chain: u32,
 ) -> Node {
+    let mut node = Zeroizing::new(*node);
     for j in start..start + steps {
-        node = ctx.f(&adrs(height, index, SF_WOTS_C_HASH, 0, chain, j), &node);
+        *node = ctx.f(&adrs(height, index, SF_WOTS_C_HASH, 0, chain, j), &node);
     }
-    node
+    *node
 }
 
 /// The `WotsCPrf` address binds the secret chain values to the tree shape and depth.
@@ -74,7 +77,7 @@ pub(crate) fn wots_c_pubkey_gen(
     let mut tips = [[0u8; 16]; WOTS_C_CHAIN_COUNT];
     for (i, tip) in tips.iter_mut().enumerate() {
         let sk = wots_c_sk(ctx, sk_seed, height, index, balanced, depth, i as u32);
-        *tip = wots_c_chain(ctx, *sk, 0, CHAIN_MAX, height, index, i as u32);
+        *tip = wots_c_chain(ctx, &sk, 0, CHAIN_MAX, height, index, i as u32);
     }
     wots_c_compress(ctx, height, index, &tips)
 }
@@ -97,7 +100,7 @@ pub(crate) fn wots_c_sign(
     out.extend_from_slice(&counter.to_be_bytes());
     for (i, &digit) in digits.iter().enumerate() {
         let sk = wots_c_sk(ctx, sk_seed, height, index, balanced, depth, i as u32);
-        out.extend_from_slice(&wots_c_chain(ctx, *sk, 0, digit, height, index, i as u32));
+        out.extend_from_slice(&wots_c_chain(ctx, &sk, 0, digit, height, index, i as u32));
     }
     Some(out)
 }
@@ -117,7 +120,7 @@ fn wots_c_pubkey_from_sig(
         let start: Node = signature[2 + i * 16..2 + (i + 1) * 16].try_into().unwrap();
         tips[i] = wots_c_chain(
             ctx,
-            start,
+            &start,
             digit,
             CHAIN_MAX - digit,
             height,

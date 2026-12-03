@@ -92,18 +92,19 @@ pub fn keygen(
 ) -> Result<(SecretKey, PublicKey)> {
     let config = TreeConfig::new(shape, depth)?;
     let part = |i: usize| -> Node { seed[i * 16..(i + 1) * 16].try_into().unwrap() };
-    let (sk_seed, sk_prf, pk_seed) = (part(0), part(1), part(2));
-    let ctx = Ctx::new(&pk_seed);
-    let sl_root = stateless::sl_root(&ctx, &sk_seed);
-    let sf_root = stateful::fxmss_node(&ctx, &sk_seed, 0, FXMSS_HEIGHT, config.balanced(), depth);
-    let sk = SecretKey {
-        sk_seed,
-        sk_prf,
-        pk_seed,
-        sl_root,
+    // Build the key in place, so the secret seeds live only in the key (which
+    // is wiped on drop) rather than in locals as well; then fill in the roots.
+    let mut sk = SecretKey {
+        sk_seed: part(0),
+        sk_prf: part(1),
+        pk_seed: part(2),
+        sl_root: [0; 16],
         config,
-        sf_root,
+        sf_root: [0; 16],
     };
+    let ctx = Ctx::new(&sk.pk_seed);
+    sk.sl_root = stateless::sl_root(&ctx, &sk.sk_seed);
+    sk.sf_root = stateful::fxmss_node(&ctx, &sk.sk_seed, 0, FXMSS_HEIGHT, config.balanced(), depth);
     let pk = sk.public_key();
     Ok((sk, pk))
 }

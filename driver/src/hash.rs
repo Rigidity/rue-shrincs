@@ -221,6 +221,14 @@ pub(crate) fn base_2b<const N: usize>(x: &[u8], b: u32) -> [u32; N] {
 mod tests {
     use super::*;
 
+    /// Hashers that absorb secrets (PRF inputs, HMAC keys) wipe their state
+    /// and buffered input when dropped.
+    #[test]
+    fn hashers_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<Sha256>();
+    }
+
     #[test]
     fn hmac_matches_rfc4231_case_2() {
         let mac = hmac_sha256(b"Jefe", &[b"what do ya want ", b"for nothing?"]);

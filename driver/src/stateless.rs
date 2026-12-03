@@ -5,6 +5,8 @@
 //! each sibling recursively instead; both produce the same nodes, since the
 //! siblings of a path cover the rest of the tree exactly once.
 
+use zeroize::Zeroizing;
+
 use crate::hash::{
     Adrs, Ctx, Node, SL_FORS_PRF, SL_FORS_ROOTS, SL_FORS_TREE, SL_WOTS_TW_HASH, SL_WOTS_TW_PK,
     SL_WOTS_TW_PRF, SL_XMSS_TREE, adrs, base_2b, h_msg_sl, prf_msg_sl,
@@ -82,10 +84,12 @@ fn wots_tw_indexes(message: &Node) -> [u32; WOTS_TW_CHAIN_COUNT] {
     out
 }
 
+/// Hashes `node` `steps` times along a chain. The values below the end of a
+/// chain are secret when signing, so the working copy is wiped.
 #[allow(clippy::too_many_arguments)]
 fn wots_tw_chain(
     ctx: &Ctx,
-    mut node: Node,
+    node: &Node,
     start: u32,
     steps: u32,
     layer: u8,
@@ -93,17 +97,25 @@ fn wots_tw_chain(
     keypair: u32,
     chain: u32,
 ) -> Node {
+    let mut node = Zeroizing::new(*node);
     for j in start..start + steps {
-        node = ctx.f(
+        *node = ctx.f(
             &adrs(layer, tree, SL_WOTS_TW_HASH, keypair, chain, j),
             &node,
         );
     }
-    node
+    *node
 }
 
-fn wots_tw_sk(ctx: &Ctx, sk_seed: &Node, layer: u8, tree: u64, keypair: u32, chain: u32) -> Node {
-    *ctx.prf(
+fn wots_tw_sk(
+    ctx: &Ctx,
+    sk_seed: &Node,
+    layer: u8,
+    tree: u64,
+    keypair: u32,
+    chain: u32,
+) -> Zeroizing<Node> {
+    ctx.prf(
         sk_seed,
         &adrs(layer, tree, SL_WOTS_TW_PRF, keypair, chain, 0),
     )
@@ -120,7 +132,7 @@ fn wots_tw_pubkey_gen(ctx: &Ctx, sk_seed: &Node, layer: u8, tree: u64, keypair: 
     let mut tips = [[0u8; 16]; WOTS_TW_CHAIN_COUNT];
     for (i, tip) in tips.iter_mut().enumerate() {
         let sk = wots_tw_sk(ctx, sk_seed, layer, tree, keypair, i as u32);
-        *tip = wots_tw_chain(ctx, sk, 0, CHAIN_MAX, layer, tree, keypair, i as u32);
+        *tip = wots_tw_chain(ctx, &sk, 0, CHAIN_MAX, layer, tree, keypair, i as u32);
     }
     wots_tw_compress(ctx, layer, tree, keypair, &tips)
 }
@@ -137,7 +149,7 @@ fn wots_tw_sign(
     for (i, &digit) in wots_tw_indexes(message).iter().enumerate() {
         let sk = wots_tw_sk(ctx, sk_seed, layer, tree, keypair, i as u32);
         out.extend_from_slice(&wots_tw_chain(
-            ctx, sk, 0, digit, layer, tree, keypair, i as u32,
+            ctx, &sk, 0, digit, layer, tree, keypair, i as u32,
         ));
     }
 }
@@ -155,7 +167,7 @@ fn wots_tw_pubkey_from_sig(
         let start: Node = signature[i * 16..(i + 1) * 16].try_into().unwrap();
         tips[i] = wots_tw_chain(
             ctx,
-            start,
+            &start,
             digit,
             CHAIN_MAX - digit,
             layer,
@@ -274,7 +286,7 @@ fn fors_sign(
     for (i, &index) in fors_indexes(digest).iter().enumerate() {
         let base = (i as u32) << SPHX_FORS_HEIGHT;
         let preimage =
-            |global: u32| *ctx.prf(sk_seed, &adrs(0, tree, SL_FORS_PRF, keypair, 0, global));
+            |global: u32| ctx.prf(sk_seed, &adrs(0, tree, SL_FORS_PRF, keypair, 0, global));
         let leaves = (0..1u32 << SPHX_FORS_HEIGHT)
             .map(|l| {
                 let global = base + l;
@@ -287,7 +299,7 @@ fn fors_sign(
             let global = ((i as u32) << (SPHX_FORS_HEIGHT as u32 - h)) + j as u32;
             ctx.h(&fors_tree_adrs(tree, keypair, h, global), l, r)
         });
-        out.extend_from_slice(&preimage(base + index));
+        out.extend_from_slice(&*preimage(base + index));
         for (j, level) in levels.iter().take(SPHX_FORS_HEIGHT).enumerate() {
             out.extend_from_slice(&level[((index >> j) ^ 1) as usize]);
         }
@@ -379,6 +391,14 @@ pub(crate) fn slh_dsa_verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The secret chain starts are wrapped so they are wiped when dropped.
+    #[test]
+    fn secret_chain_starts_are_zeroizing() {
+        let ctx = Ctx::new(&[0; 16]);
+        let sk: Zeroizing<Node> = wots_tw_sk(&ctx, &[1; 16], 0, 0, 0, 0);
+        assert_ne!(*sk, [0; 16]);
+    }
 
     /// The reference's `wots_tw_message_to_indexes_alt` (FIPS 205 style) must
     /// agree with the simple checksum split.
