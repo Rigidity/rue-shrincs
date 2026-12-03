@@ -14,7 +14,9 @@
 //! [`sign_stateful`] takes the counter explicitly and does no bookkeeping. Use
 //! a [`StatefulSigner`], which durably reserves each counter in a
 //! [`CounterStore`] before it signs, unless you manage counters yourself with
-//! the same guarantees.
+//! the same guarantees. The durable store this crate provides,
+//! `FileCounterStore` (opened with `StatefulSigner::open`), is Unix-only; on
+//! other platforms implement [`CounterStore`] with a durable write yourself.
 //!
 //! Never restore a counter store, or a secret key with its counter, from a
 //! backup or snapshot and keep signing statefully from it: the backup's counter
@@ -41,6 +43,8 @@
 
 mod counter;
 mod error;
+#[cfg(unix)]
+mod file_store;
 mod hash;
 mod keys;
 mod params;
@@ -53,10 +57,10 @@ mod stateless;
 #[cfg(test)]
 mod tests;
 
-pub use counter::{
-    CounterStore, ExhaustionPolicy, FileCounterStore, MemoryCounterStore, StatefulSigner,
-};
+pub use counter::{CounterStore, ExhaustionPolicy, MemoryCounterStore, StatefulSigner};
 pub use error::{Error, Result};
+#[cfg(unix)]
+pub use file_store::FileCounterStore;
 pub use keys::{PublicKey, SecretKey, TreeConfig, TreeShape};
 pub use params::{
     FXMSS_HEIGHT, MAX_BALANCED_DEPTH, MAX_CONTEXT_LEN, PUBLIC_KEY_SIZE, SECRET_KEY_SIZE, SEED_SIZE,

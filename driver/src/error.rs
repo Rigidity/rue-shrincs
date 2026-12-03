@@ -62,6 +62,26 @@ pub enum Error {
     #[error("the counter store at {0} is locked by another signer")]
     StoreLocked(PathBuf),
 
+    /// A file-backed counter store path has no file name, or names something
+    /// other than a regular file.
+    #[error("{0} is not a usable counter store path")]
+    InvalidStorePath(PathBuf),
+
+    /// A file-backed counter store is a symlink. Open the store by its real
+    /// path; see [`crate::FileCounterStore`].
+    #[error("the counter store at {0} is a symlink; open it by its real path")]
+    StoreSymlink(PathBuf),
+
+    /// A file-backed counter store has more than one hard link, so it could be
+    /// opened under two names with two locks.
+    #[error("the counter store at {0} has more than one hard link")]
+    StoreHardLinked(PathBuf),
+
+    /// A file-backed counter store's file or directory was replaced, moved or
+    /// swapped for a symlink after the store was opened.
+    #[error("the counter store at {0} was replaced or moved after it was opened")]
+    StoreReplaced(PathBuf),
+
     /// A counter store file could not be parsed.
     #[error("the counter store is corrupt: {0}")]
     CorruptStore(String),

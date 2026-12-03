@@ -191,3 +191,137 @@ fn signer_refuses_a_store_for_another_key() {
     let signer = StatefulSigner::new(sk_a, MemoryCounterStore::new(&pk_a, 0)).unwrap();
     assert_eq!(signer.store().public_key(), pk_a);
 }
+
+/// A store file reached through a symlink is refused, so a second path to the
+/// same store can't take a second lock or have its rename replace the symlink
+/// while the real file stays behind.
+#[cfg(unix)]
+#[test]
+fn file_store_refuses_a_symlinked_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, pk) = key(1);
+    let real = dir.path().join("real.counter");
+    let alias = dir.path().join("alias.counter");
+    FileCounterStore::create(&real, &pk).unwrap();
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+    let held = FileCounterStore::open(&real, &pk).unwrap();
+    assert!(matches!(
+        FileCounterStore::open(&alias, &pk),
+        Err(Error::StoreSymlink(_))
+    ));
+    drop(held);
+    // Refused even when nobody else holds the store.
+    assert!(matches!(
+        FileCounterStore::open(&alias, &pk),
+        Err(Error::StoreSymlink(_))
+    ));
+    // A dangling symlink is not followed by create either.
+    let dangling = dir.path().join("dangling.counter");
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
+    assert!(matches!(
+        FileCounterStore::create(&dangling, &pk),
+        Err(Error::StoreExists(_))
+    ));
+    assert!(!dir.path().join("nowhere").exists());
+
+    // A store swapped for a symlink after it was opened is refused on the
+    // next reservation.
+    let mut store = FileCounterStore::open(&real, &pk).unwrap();
+    let moved = dir.path().join("moved.counter");
+    fs::rename(&real, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &real).unwrap();
+    assert!(matches!(store.reserve(), Err(Error::StoreSymlink(_))));
+    drop(store);
+
+    // So is a store replaced by another file.
+    fs::remove_file(&real).unwrap();
+    fs::rename(&moved, &real).unwrap();
+    let mut store = FileCounterStore::open(&real, &pk).unwrap();
+    fs::copy(&real, &moved).unwrap();
+    fs::rename(&moved, &real).unwrap();
+    assert!(matches!(store.reserve(), Err(Error::StoreReplaced(_))));
+}
+
+/// A store file with another hard link is refused, wherever the other link
+/// lives: each name would get its own lock.
+#[cfg(unix)]
+#[test]
+fn file_store_refuses_a_hard_linked_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, pk) = key(1);
+    let real = dir.path().join("real.counter");
+    FileCounterStore::create(&real, &pk).unwrap();
+    let elsewhere = dir.path().join("sub");
+    fs::create_dir(&elsewhere).unwrap();
+    let link = elsewhere.join("real.counter");
+    fs::hard_link(&real, &link).unwrap();
+
+    for path in [&real, &link] {
+        assert!(matches!(
+            FileCounterStore::open(path, &pk),
+            Err(Error::StoreHardLinked(_))
+        ));
+    }
+    fs::remove_file(&link).unwrap();
+
+    // A hard link made after the store was opened is caught before the
+    // rename leaves it pointing at the old counter.
+    let mut store = FileCounterStore::open(&real, &pk).unwrap();
+    assert_eq!(store.reserve().unwrap(), 0);
+    fs::hard_link(&real, &link).unwrap();
+    assert!(matches!(store.reserve(), Err(Error::StoreHardLinked(_))));
+}
+
+/// Opening the same store through a symlinked directory finds the same lock.
+#[cfg(unix)]
+#[test]
+fn file_store_lock_follows_the_real_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, pk) = key(1);
+    let real = dir.path().join("real.counter");
+    FileCounterStore::create(&real, &pk).unwrap();
+    let dir_link = dir.path().join("dir-link");
+    std::os::unix::fs::symlink(dir.path(), &dir_link).unwrap();
+
+    let held = FileCounterStore::open(&real, &pk).unwrap();
+    assert!(matches!(
+        FileCounterStore::open(dir_link.join("real.counter"), &pk),
+        Err(Error::StoreLocked(_))
+    ));
+    assert!(held.path().is_absolute());
+    drop(held);
+    let via_link = FileCounterStore::open(dir_link.join("real.counter"), &pk).unwrap();
+    assert_eq!(via_link.path(), fs::canonicalize(&real).unwrap());
+}
+
+#[test]
+fn signer_opens_and_creates_its_own_file_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("own.counter");
+    let (sk, pk) = key(2);
+
+    // Opening never creates a missing store.
+    assert!(matches!(
+        StatefulSigner::open(sk.clone(), &path),
+        Err(Error::Io(_))
+    ));
+    let mut signer = StatefulSigner::create(sk.clone(), &path).unwrap();
+    assert_eq!(signer.store().public_key(), pk);
+    signer.sign(b"a", b"", None).unwrap();
+    drop(signer);
+    assert!(matches!(
+        StatefulSigner::create(sk.clone(), &path),
+        Err(Error::StoreExists(_))
+    ));
+
+    let signer = StatefulSigner::open(sk, &path).unwrap();
+    assert_eq!(signer.store().next_counter().unwrap(), 1);
+    // Another key's signer can't open this key's store.
+    let (other_sk, _) = keygen(&[10u8; 48], TreeShape::Unbalanced, 1).unwrap();
+    drop(signer);
+    assert!(matches!(
+        StatefulSigner::open(other_sk, &path),
+        Err(Error::StoreKeyMismatch)
+    ));
+}
