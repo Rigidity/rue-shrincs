@@ -1,4 +1,10 @@
-"""Compile Chialisp 26 and check upstream signatures plus hostile inputs."""
+"""Run chialisp-shrincs's original test suite against the compiled Rue verifier.
+
+This is Bram Cohen's `test_shrincs.py`, unchanged except that it loads the Rue verifier's hex
+(`build/verify.rue.hex`, or the path in `RUE_HEX`) instead of compiling `verify.clsp`, and it
+treats brun's `FAIL:` output as a failure, since older versions of brun exit with 0 on a raise.
+It needs `brun` on `PATH` (or `CHIALISP_BRUN`), from clvm_tools_rs.
+"""
 import json
 import os
 from pathlib import Path
@@ -35,27 +41,13 @@ def args(*values):
 class ShrincsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.data = json.loads((HERE / 'vectors.json').read_text())
+        cls.data = json.loads((HERE.parent / 'vectors' / 'vectors.json').read_text())
         cls.vectors = cls.data['vectors']
         cls.temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.temp.cleanup)
         cls.program = Path(cls.temp.name) / 'verify.hex'
-        compiled = subprocess.run(
-            [os.environ.get('CHIALISP_RUN', 'run'), '--fail-on-error', '-d',
-             '--symbol-output-file', str(Path(cls.temp.name) / 'verify.sym'),
-             str(HERE / 'verify.clsp')],
-            text=True, capture_output=True, check=True,
-        )
-        source = Path(cls.temp.name) / 'verify.clvm'
-        source.write_text(compiled.stdout)
-        assembled = subprocess.run(
-            [os.environ.get('CHIALISP_OPC', 'opc'), str(source)],
-            text=True, capture_output=True, check=True,
-        )
-        if os.environ.get('RUE_HEX'):
-            cls.program.write_text(Path(os.environ['RUE_HEX']).read_text().strip())
-        else:
-            cls.program.write_text(assembled.stdout.strip())
+        source = Path(os.environ.get('RUE_HEX', HERE.parent / 'build' / 'verify.rue.hex'))
+        cls.program.write_text(source.read_text().strip())
         print(f'Compiled verifier: {len(bytes.fromhex(cls.program.read_text()))} bytes')
         cls.costs = {}
 

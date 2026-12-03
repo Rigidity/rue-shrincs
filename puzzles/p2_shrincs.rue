@@ -1,0 +1,30 @@
+// A coin that can only be spent with a SHRINCS signature, in the style of the standard
+// `p2_delegated_puzzle`. The public key is curried in, and the solution provides the coin's ID, a
+// delegated puzzle and its solution, and a SHRINCS signature.
+//
+// The signed message is `sha256(DOMAIN + tree_hash(delegated_puzzle) + my_coin_id)`, and the
+// puzzle asserts `my_coin_id` with `ASSERT_MY_COIN_ID`. So a signature can't be replayed on another
+// coin (or another network, since coin IDs differ between them), and can't be reused with another
+// delegated puzzle. As with `p2_delegated_puzzle`, the delegated solution isn't signed, so the
+// delegated puzzle shouldn't trust it (a quoted list of conditions doesn't read it at all).
+
+import shrincs::verify_shrincs;
+
+/// Separates the messages this puzzle signs from any other use of the same SHRINCS key.
+const DOMAIN: Bytes = "chia-shrincs-p2-v1";
+
+fn main(
+    public_key: Bytes,
+    my_coin_id: Bytes,
+    delegated_puzzle: fn(...solution: Any) -> List<Condition>,
+    delegated_solution: Any,
+    signature: Bytes,
+) -> List<Condition> {
+    // The coin ID comes from the solution, so its length has to be checked before it's hashed.
+    assert my_coin_id is Bytes32;
+
+    let message = sha256(DOMAIN + tree_hash(delegated_puzzle) + my_coin_id);
+    verify_shrincs(public_key, message, signature);
+
+    [AssertMyCoinId { coin_id: my_coin_id }, ...delegated_puzzle(...delegated_solution)]
+}

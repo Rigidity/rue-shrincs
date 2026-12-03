@@ -1,6 +1,7 @@
 [compiler]
 version = "0.13.1"
 entrypoint = "puzzles"
+dist_dir = "build"
 
 [formatter]
 max_width = 100
