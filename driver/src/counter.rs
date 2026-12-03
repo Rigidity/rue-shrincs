@@ -97,13 +97,45 @@ pub enum ExhaustionPolicy {
     Error,
 }
 
+/// Where a signer's stateless signatures get their `opt_rand`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatelessRandomness {
+    /// Draw 16 fresh bytes from the operating system for each signature (the
+    /// hedged variant). The signature stays secure if the randomness is bad,
+    /// and resists fault and side-channel attacks better than deterministic
+    /// signing.
+    #[default]
+    Hedged,
+    /// Use no randomness (`opt_rand = None`), so signing the same message
+    /// twice gives the same signature.
+    Deterministic,
+}
+
+impl StatelessRandomness {
+    /// The `opt_rand` to pass to [`sign_stateless`] for one signature.
+    pub fn opt_rand(self) -> Result<Option<[u8; 16]>> {
+        match self {
+            Self::Hedged => {
+                let mut bytes = [0u8; 16];
+                getrandom::fill(&mut bytes).map_err(|err| Error::Randomness(Box::new(err)))?;
+                Ok(Some(bytes))
+            }
+            Self::Deterministic => Ok(None),
+        }
+    }
+}
+
 /// Signs with a secret key and a [`CounterStore`]: each stateful signature
 /// first durably reserves its counter, then signs with it.
+///
+/// Stateless signatures (once the counters run out) are hedged by default;
+/// see [`with_stateless_randomness`](Self::with_stateless_randomness).
 #[derive(Debug)]
 pub struct StatefulSigner<S> {
     secret_key: SecretKey,
     store: S,
     policy: ExhaustionPolicy,
+    randomness: StatelessRandomness,
 }
 
 impl<S: CounterStore> StatefulSigner<S> {
@@ -120,12 +152,20 @@ impl<S: CounterStore> StatefulSigner<S> {
             secret_key,
             store,
             policy: ExhaustionPolicy::default(),
+            randomness: StatelessRandomness::default(),
         })
     }
 
     /// Sets the exhaustion policy.
     pub fn with_policy(mut self, policy: ExhaustionPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Sets where stateless signatures get their randomness (hedged by
+    /// default).
+    pub fn with_stateless_randomness(mut self, randomness: StatelessRandomness) -> Self {
+        self.randomness = randomness;
         self
     }
 
@@ -147,14 +187,9 @@ impl<S: CounterStore> StatefulSigner<S> {
 
     /// Signs `message` under `ctx`. Reserves the next counter and signs
     /// statefully while counters remain; afterwards follows the
-    /// [`ExhaustionPolicy`]. `opt_rand` is used only by a stateless signature
-    /// (`None` is deterministic; 16 fresh random bytes give the hedged variant).
-    pub fn sign(
-        &mut self,
-        message: &[u8],
-        ctx: &[u8],
-        opt_rand: Option<[u8; 16]>,
-    ) -> Result<Signature> {
+    /// [`ExhaustionPolicy`], signing statelessly with the signer's
+    /// [`StatelessRandomness`].
+    pub fn sign(&mut self, message: &[u8], ctx: &[u8]) -> Result<Signature> {
         // Reject a bad context before burning a counter on it.
         if ctx.len() > crate::MAX_CONTEXT_LEN {
             return Err(Error::ContextTooLong(ctx.len()));
@@ -171,6 +206,7 @@ impl<S: CounterStore> StatefulSigner<S> {
         match (counter, self.policy) {
             (Some(counter), _) => sign_stateful(&self.secret_key, message, ctx, counter),
             (None, ExhaustionPolicy::FallBackToStateless) => {
+                let opt_rand = self.randomness.opt_rand()?;
                 sign_stateless(&self.secret_key, message, ctx, opt_rand)
             }
             (None, ExhaustionPolicy::Error) => Err(Error::CounterExhausted {

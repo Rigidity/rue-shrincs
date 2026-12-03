@@ -20,6 +20,7 @@ use shrincs_driver::puzzle::{
 };
 use shrincs_driver::{
     MemoryCounterStore, PublicKey, SecretKey, StatefulSigner, TreeShape, keygen, sign_stateful,
+    sign_stateless,
 };
 
 /// Every spend here must cost less than this (the whole spend bundle,
@@ -165,17 +166,40 @@ fn stateful_and_stateless_spends() {
     assert_eq!(parsed.signature.len(), 5777);
     spend_and_check(&mut sim, coin_spend, "stateless (exhausted signer)");
 
-    // Stateless, deterministic and hedged.
-    for opt_rand in [None, Some([9; 16])] {
+    // Stateless, hedged and deterministic.
+    for mut signer in [
+        StatelessSigner::new(&sk),
+        StatelessSigner::deterministic(&sk),
+    ] {
         let coin = sim.new_coin(puzzle_hash, 4_000);
         let (conditions, _, _) = outputs(coin.amount);
-        let mut signer = StatelessSigner {
-            secret_key: &sk,
-            opt_rand,
-        };
         let coin_spend = spend_p2_shrincs(&mut ctx, coin, &pk, conditions, &mut signer).unwrap();
-        spend_and_check(&mut sim, coin_spend, &format!("stateless ({opt_rand:?})"));
+        let label = format!("stateless ({:?})", signer.randomness);
+        spend_and_check(&mut sim, coin_spend, &label);
     }
+}
+
+#[test]
+fn spend_signers_hedge_stateless_signatures_by_default() {
+    let (sk, pk) = key(9, 1);
+    let message = [3; 32];
+    let deterministic = sign_stateless(&sk, &message, b"", None).unwrap();
+
+    // An exhausted stateful signer's fallback, and the stateless signer.
+    let mut exhausted = StatefulSigner::new(sk.clone(), MemoryCounterStore::new(&pk, 2)).unwrap();
+    let mut stateless = StatelessSigner::new(&sk);
+    let signers: [&mut dyn SpendSigner; 2] = [&mut exhausted, &mut stateless];
+    for signer in signers {
+        let first = signer.sign_spend_message(&message).unwrap();
+        let second = signer.sign_spend_message(&message).unwrap();
+        assert_eq!(first.len(), 5777);
+        assert!(pk.verify(&message, b"", &first) && pk.verify(&message, b"", &second));
+        assert_ne!(first, second);
+        assert_ne!(first, deterministic);
+    }
+
+    let mut signer = StatelessSigner::deterministic(&sk);
+    assert_eq!(signer.sign_spend_message(&message).unwrap(), deterministic);
 }
 
 #[test]

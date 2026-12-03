@@ -57,7 +57,9 @@ mod stateless;
 #[cfg(test)]
 mod tests;
 
-pub use counter::{CounterStore, ExhaustionPolicy, MemoryCounterStore, StatefulSigner};
+pub use counter::{
+    CounterStore, ExhaustionPolicy, MemoryCounterStore, StatefulSigner, StatelessRandomness,
+};
 pub use error::{Error, Result};
 #[cfg(unix)]
 pub use file_store::FileCounterStore;

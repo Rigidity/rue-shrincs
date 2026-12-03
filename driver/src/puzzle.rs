@@ -46,7 +46,7 @@ use clvmr::serde::node_from_bytes;
 use clvmr::{Allocator, ChiaDialect, ClvmFlags, MEMPOOL_MODE, NodePtr, run_program};
 use sha2::{Digest, Sha256};
 
-use crate::counter::{CounterStore, StatefulSigner};
+use crate::counter::{CounterStore, StatefulSigner, StatelessRandomness};
 use crate::keys::{PublicKey, SecretKey};
 use crate::sign_stateless;
 use crate::signature::Signature;
@@ -194,15 +194,15 @@ pub trait SpendSigner {
 }
 
 /// Signs statefully while counters remain, then follows the signer's
-/// exhaustion policy (stateless fallback with deterministic randomness, or an
-/// error).
+/// exhaustion policy (a stateless fallback, hedged unless the signer was set
+/// to [`StatelessRandomness::Deterministic`], or an error).
 impl<S: CounterStore> SpendSigner for StatefulSigner<S> {
     fn public_key(&self) -> PublicKey {
         StatefulSigner::public_key(self)
     }
 
     fn sign_spend_message(&mut self, message: &[u8; 32]) -> crate::Result<Signature> {
-        self.sign(message, b"", None)
+        self.sign(message, b"")
     }
 }
 
@@ -211,17 +211,24 @@ impl<S: CounterStore> SpendSigner for StatefulSigner<S> {
 pub struct StatelessSigner<'a> {
     /// The secret key.
     pub secret_key: &'a SecretKey,
-    /// `None` for deterministic signing, or 16 fresh random bytes for the
-    /// hedged variant.
-    pub opt_rand: Option<[u8; 16]>,
+    /// Where each signature's `opt_rand` comes from.
+    pub randomness: StatelessRandomness,
 }
 
 impl<'a> StatelessSigner<'a> {
-    /// A deterministic stateless signer.
+    /// A stateless signer that hedges each signature with fresh randomness.
     pub fn new(secret_key: &'a SecretKey) -> Self {
         Self {
             secret_key,
-            opt_rand: None,
+            randomness: StatelessRandomness::Hedged,
+        }
+    }
+
+    /// A deterministic stateless signer (`opt_rand = None`).
+    pub fn deterministic(secret_key: &'a SecretKey) -> Self {
+        Self {
+            secret_key,
+            randomness: StatelessRandomness::Deterministic,
         }
     }
 }
@@ -232,7 +239,7 @@ impl SpendSigner for StatelessSigner<'_> {
     }
 
     fn sign_spend_message(&mut self, message: &[u8; 32]) -> crate::Result<Signature> {
-        sign_stateless(self.secret_key, message, b"", self.opt_rand)
+        sign_stateless(self.secret_key, message, b"", self.randomness.opt_rand()?)
     }
 }
 

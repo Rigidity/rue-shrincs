@@ -4,7 +4,7 @@ use std::fs;
 
 use shrincs_driver::{
     CounterStore, Error, ExhaustionPolicy, FileCounterStore, MemoryCounterStore, SignatureKind,
-    StatefulSigner, TreeShape, keygen, verify,
+    StatefulSigner, StatelessRandomness, TreeShape, keygen, sign_stateless, verify,
 };
 
 fn key(depth: u8) -> (shrincs_driver::SecretKey, shrincs_driver::PublicKey) {
@@ -96,7 +96,7 @@ fn signer_uses_each_counter_then_falls_back() {
     assert_eq!(signer.remaining_stateful().unwrap(), 4);
     let mut leaves = Vec::new();
     for i in 0..4u8 {
-        let sig = signer.sign(&[i], b"", None).unwrap();
+        let sig = signer.sign(&[i], b"").unwrap();
         assert!(verify(&pk, &[i], b"", &sig));
         let SignatureKind::Stateful {
             leaf_height,
@@ -110,7 +110,7 @@ fn signer_uses_each_counter_then_falls_back() {
     assert_eq!(leaves, [(1, 254), (1, 253), (1, 252), (0, 252)]);
     assert_eq!(signer.remaining_stateful().unwrap(), 0);
 
-    let sig = signer.sign(b"later", b"", Some([1; 16])).unwrap();
+    let sig = signer.sign(b"later", b"").unwrap();
     assert_eq!(sig.kind(), SignatureKind::Stateless);
     assert!(verify(&pk, b"later", b"", &sig));
     // Falling back does not keep advancing the store.
@@ -124,7 +124,7 @@ fn signer_can_refuse_when_exhausted() {
         .unwrap()
         .with_policy(ExhaustionPolicy::Error);
     assert!(matches!(
-        signer.sign(b"m", b"", None),
+        signer.sign(b"m", b""),
         Err(Error::CounterExhausted {
             counter: 2,
             capacity: 2
@@ -137,7 +137,7 @@ fn signer_does_not_burn_counters_on_bad_context() {
     let (sk, pk) = key(1);
     let mut signer = StatefulSigner::new(sk, MemoryCounterStore::new(&pk, 0)).unwrap();
     assert!(matches!(
-        signer.sign(b"m", &[0; 256], None),
+        signer.sign(b"m", &[0; 256]),
         Err(Error::ContextTooLong(256))
     ));
     assert_eq!(signer.store().next_counter().unwrap(), 0);
@@ -151,12 +151,12 @@ fn signer_with_file_store_survives_restart() {
 
     let store = FileCounterStore::create(&path, &pk).unwrap();
     let mut signer = StatefulSigner::new(sk.clone(), store).unwrap();
-    let first = signer.sign(b"a", b"", None).unwrap();
+    let first = signer.sign(b"a", b"").unwrap();
     drop(signer);
 
     let store = FileCounterStore::open(&path, &pk).unwrap();
     let mut signer = StatefulSigner::new(sk, store).unwrap();
-    let second = signer.sign(b"b", b"", None).unwrap();
+    let second = signer.sign(b"b", b"").unwrap();
     assert!(verify(&pk, b"a", b"", &first));
     assert!(verify(&pk, b"b", b"", &second));
     assert_ne!(
@@ -308,7 +308,7 @@ fn signer_opens_and_creates_its_own_file_store() {
     ));
     let mut signer = StatefulSigner::create(sk.clone(), &path).unwrap();
     assert_eq!(signer.store().public_key(), pk);
-    signer.sign(b"a", b"", None).unwrap();
+    signer.sign(b"a", b"").unwrap();
     drop(signer);
     assert!(matches!(
         StatefulSigner::create(sk.clone(), &path),
@@ -324,4 +324,25 @@ fn signer_opens_and_creates_its_own_file_store() {
         StatefulSigner::open(other_sk, &path),
         Err(Error::StoreKeyMismatch)
     ));
+}
+
+#[test]
+fn signer_hedges_its_stateless_fallback_by_default() {
+    let (sk, pk) = key(1);
+    // Exhausted from the start, so every signature is stateless.
+    let mut signer = StatefulSigner::new(sk.clone(), MemoryCounterStore::new(&pk, 2)).unwrap();
+    let first = signer.sign(b"m", b"").unwrap();
+    let second = signer.sign(b"m", b"").unwrap();
+    assert_eq!(first.kind(), SignatureKind::Stateless);
+    assert!(verify(&pk, b"m", b"", &first) && verify(&pk, b"m", b"", &second));
+    assert_ne!(first, second, "fresh randomness for each signature");
+    let deterministic = sign_stateless(&sk, b"m", b"", None).unwrap();
+    assert_ne!(first, deterministic);
+
+    // Deterministic signing is still available on request.
+    let mut signer = StatefulSigner::new(sk, MemoryCounterStore::new(&pk, 2))
+        .unwrap()
+        .with_stateless_randomness(StatelessRandomness::Deterministic);
+    assert_eq!(signer.sign(b"m", b"").unwrap(), deterministic);
+    assert_eq!(signer.sign(b"m", b"").unwrap(), deterministic);
 }

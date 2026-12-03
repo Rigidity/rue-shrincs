@@ -90,6 +90,11 @@ pub enum Error {
     #[error("the counter store belongs to a different public key")]
     StoreKeyMismatch,
 
+    /// The operating system's random number generator failed while drawing
+    /// the randomness for a hedged stateless signature.
+    #[error("could not get randomness for a hedged signature: {0}")]
+    Randomness(Box<dyn std::error::Error + Send + Sync>),
+
     /// An I/O error from a counter store.
     #[error("counter store I/O error: {0}")]
     Io(#[from] std::io::Error),

@@ -18,8 +18,8 @@ fn relative_store_path_survives_chdir() {
     let mut signer = StatefulSigner::new(sk, store).unwrap();
 
     std::env::set_current_dir(b.path()).unwrap();
-    signer.sign(b"one", b"", None).unwrap();
-    signer.sign(b"two", b"", None).unwrap();
+    signer.sign(b"one", b"").unwrap();
+    signer.sign(b"two", b"").unwrap();
     drop(signer);
 
     let store = FileCounterStore::open(a.path().join("store"), &pk).unwrap();
