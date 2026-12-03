@@ -4,18 +4,23 @@
 //
 // Every tweakable hash is `sha256(seed || Z48 || address || data)[..16]` with a 22-byte address
 // `height(1) || index(8) || kind(1) || word(4) || word(4) || word(4)`. To keep CLVM cost down,
-// the caller builds `seed || Z48 || <constant address prefix>` once per chain or tree, and the
-// inner loops only append the bytes that change.
+// `seed || Z48` and the constant start of each address are concatenated once per chain or tree,
+// and the inner loops only add the bytes that change, as extra `sha256` arguments where they can.
+// Chain tips and FORS roots are collected in lists and hashed with a spread `sha256`.
 
 const Z3: Bytes = 0x000000;
-const Z48: Bytes = 0x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 as Bytes;
+const Z8: Bytes = 0x0000000000000000;
 
-// One-byte words 0..14. `STEPS[d..]` is the list of step words a WOTS chain still has to take from
-// digit `d` (empty for 15), and `STEPS[1..]` gives the Merkle heights 1, 2, ...
+// 2^32 and 2^64, the bounds for `be`'s 4-byte and 8-byte words.
+const B4: Int = 4294967296;
+const B8: Int = 18446744073709551616;
+
+// The low bytes of the step words 0..14. `STEPS[d..]` holds the steps a WOTS chain still has to
+// take from digit `d`, and is empty for 15.
 const STEPS: Bytes = 0x000102030405060708090a0b0c0d0e;
 
 // Wire integers are unsigned and big-endian, so a leading zero byte keeps them positive.
-fn uint(bytes: Bytes) -> Int {
+inline fn uint(bytes: Bytes) -> Int {
     (0x00 + bytes) as Int
 }
 
@@ -25,13 +30,14 @@ fn be(value: Int, bound: Int) -> Bytes {
     ((value + bound) as Bytes)[1..]
 }
 
-// Sums the 4-bit digits of `data`. `>>>` is a logical shift, so the byte's sign doesn't matter.
-fn nibble_sum(data: Bytes, sum: Int) -> Int {
+// The WOTS checksum, 480 minus the sum of the 4-bit digits of `data`. `>>>` is a logical shift,
+// so the byte's sign doesn't matter.
+fn checksum(data: Bytes) -> Int {
     if data == nil {
-        sum
+        480
     } else {
         inline let byte = data[..1] as Int;
-        nibble_sum(data[1..], sum + (byte >>> 4) + (byte & 15))
+        checksum(data[1..]) - (byte >>> 4) - (byte & 15)
     }
 }
 
@@ -44,156 +50,173 @@ fn chain(base: Bytes, steps: Bytes, node: Bytes) -> Bytes {
     }
 }
 
-// Two WOTS chains per digit byte, returning their tips followed by `tail`. `words` holds the
-// two chain indices as bytes, after a leading 0x01 that keeps the integer three bytes long.
-fn wots(base: Bytes, words: Int, sig: Bytes, digits: Bytes, tail: List<Bytes>) -> List<Bytes> {
-    if digits == nil {
-        tail
+// One WOTS chain per 4-bit digit, until `sig` runs out. `index` is 256 plus the chain index, so
+// its last byte is the index word's. The next digit is always the high half of `digits`'s first
+// byte: `shifted` is the same bytes shifted left by 4 bits, so alternating between the two
+// visits every digit in order without any masking.
+fn wots(base: Bytes, index: Int, sig: Bytes, digits: Bytes, shifted: Bytes) -> List<Bytes> {
+    if sig == nil {
+        nil
     } else {
-        inline let byte = digits[..1] as Int;
-        inline let pair = words as Bytes;
         [
-            chain(base + pair[1..2] + Z3, STEPS[byte >>> 4..], sig[..16]),
-            chain(base + pair[2..] + Z3, STEPS[byte & 15..], sig[16..32]),
-            ...wots(base, words + 514, sig[32..], digits[1..], tail),
+            chain(
+                base + (index as Bytes)[1..] + Z3,
+                STEPS[(digits[..1] as Int) >>> 4..],
+                sig[..16],
+            ),
+            ...wots(base, index + 1, sig[16..], shifted, digits[1..]),
         ]
     }
 }
 
-// A Merkle path. `base` is the seed block and address up to the height word, which is the next
-// byte of `heights`, followed by the parent's index. The path ends when `auth` runs out.
-fn merkle(base: Bytes, heights: Bytes, index: Int, auth: Bytes, node: Bytes) -> Bytes {
-    if auth == nil {
-        node
-    } else {
-        let parent = index >>> 1;
-        let prefix = base + heights[..1] + be(parent, 4294967296);
-        let sibling = auth[..16];
-        let hash = inline if index & 1 != 0 {
-            sha256(prefix + sibling + node)
-        } else {
-            sha256(prefix + node + sibling)
-        };
-        merkle(base, heights[1..], parent, auth[16..], hash[..16])
-    }
+// A WOTS public key: the hash of the chain tips for `digits` under the address in `head`.
+// Shifting 0x01 || digits left by 4 bits keeps the integer's width fixed, and dropping its first
+// byte leaves `digits` shifted for `wots`.
+fn wots_key(head: Bytes, base: Bytes, sig: Bytes, digits: Bytes) -> Bytes {
+    sha256(...[
+        head,
+        ...wots(base, 256, sig, digits, ((((0x01 + digits) as Int) << 4) as Bytes)[1..]),
+    ])[..16]
 }
 
-// Stateful addresses put the node's height and index in the prefix instead. `height` is offset by
-// 256, so its last byte is the height word.
-fn fxmss_path(block: Bytes, height: Int, index: Int, auth: Bytes, node: Bytes) -> Bytes {
+// A Merkle path, ending when `auth` runs out. Each address is `base`, the parent's height byte
+// (`height` is offset by 256, so it's the last byte of `height + 1`), the parent's index and then
+// `suffix`. That covers both layouts: stateless addresses end in a 4-byte index and have no
+// suffix, and stateful ones have an 8-byte index and a nonempty suffix.
+fn merkle(base: Bytes, suffix: Bytes, height: Int, index: Int, auth: Bytes, node: Bytes) -> Bytes {
     if auth == nil {
         node
     } else {
         let parent = index >>> 1;
         let next = height + 1;
-        let prefix = block
-            + (next as Bytes)[1..]
-            + be(parent, 18446744073709551616)
-            + 0x12000000000000000000000000;
-        let sibling = auth[..16];
-        let hash = inline if index & 1 != 0 {
-            sha256(prefix + sibling + node)
-        } else {
-            sha256(prefix + node + sibling)
-        };
-        fxmss_path(block, next, parent, auth[16..], hash[..16])
+        let odd = index & 1;
+        // Both children are cheap to look up, so an eager `inline if` orders them without a branch.
+        inline let sibling = auth[..16];
+        let hash = sha256(
+            base
+                + (next as Bytes)[1..]
+                + be(parent, inline if suffix == nil { B4 } else { B8 })
+                + suffix
+                + inline if odd != 0 {
+                    sibling
+                } else {
+                    node
+                }
+                + inline if odd != 0 {
+                    node
+                } else {
+                    sibling
+                },
+        );
+        merkle(base, suffix, next, parent, auth[16..], hash[..16])
     }
 }
 
-fn stateful(
+inline fn stateful(
     block: Bytes,
+    rs: Bytes,
     sl_root: Bytes,
     sf_root: Bytes,
     msg: Bytes,
     sig: Bytes,
-    height: Int,
-) -> Bytes {
-    let depth = 255 - height;
-    let index_size = inline if depth > 64 { 8 } else { (depth + 7) >> 3 };
-    let start = 17 + index_size;
+    level: Int,
+) -> Bool {
+    let depth = 511 - level;
+    // The leaf index has `bits` bits, in as few whole bytes as that takes.
+    inline let bits = inline if depth > 64 { 64 } else { depth };
+    let start = (bits + 143) >> 3;
     let index = uint(sig[17..start]);
-    let max_bits = inline if depth > 64 { 64 } else { depth };
-
-    assert sig.length == start + 514 + depth * 16 && (1 << max_bits) > index;
-
-    let seed = block[..16];
-    let r = sig[1..17];
-    let leaf = be(height, 256) + be(index, 18446744073709551616);
-    let digest = sha256(
-        r + seed + sha256(r + seed + sf_root + leaf + 0x0000 + sl_root + msg) + leaf,
-    );
+    let leaf = (level as Bytes)[1..] + be(index, B8);
+    let digest = sha256(rs + sha256(rs + sf_root + leaf + 0x0000 + sl_root + msg) + leaf);
     let digits = sha256(block + leaf + 0x16 + digest + 0x00000000 + sig[start..start + 2])[..16];
+    let node = wots_key(
+        block + leaf + 0x11000000000000000000000000,
+        block + leaf + 0x1000000000000000,
+        sig[start + 2..start + 514],
+        digits,
+    );
+    let root = merkle(block, 0x12000000000000000000000000, level, index, sig[start + 514..], node);
 
-    assert nibble_sum(digits, 0) == 240;
-
-    let tips = wots(block + leaf + 0x1000000000000000, 65537, sig[start + 2..], digits, nil);
-    let node = sha256(...[block + leaf + 0x11000000000000000000000000, ...tips])[..16];
-    fxmss_path(block, height + 256, index, sig[start + 514..], node)
+    (sig.length == start + 514 + depth * 16)
+        & ((1 << bits) > index)
+        & (checksum(digits) == 240)
+        & (root == sf_root)
 }
 
-// FORS reads ten 13-bit indices from the leading 130 bits of the digest. `shift` counts down
-// from 117 and `offset` (the global index of each tree's first leaf) up in steps of 8192.
-fn fors(base: Bytes, sig: Bytes, digest: Int, shift: Int, offset: Int) -> List<Bytes> {
+// FORS reads ten 13-bit indices from the leading 130 bits of the digest's first 17 bytes. Each
+// tree shifts `digest` left by 13 bits, so the next index is always at bits 123 to 135. `offset`
+// is the global index of the tree's first leaf.
+fn fors(base: Bytes, sig: Bytes, digest: Int, offset: Int) -> List<Bytes> {
     if sig == nil {
         nil
     } else {
-        let index = offset + ((digest >>> shift) & 8191);
-        let node = sha256(base + 0x00000000 + be(index, 4294967296) + sig[..16])[..16];
+        let index = offset + ((digest >>> 123) & 8191);
+        let node = sha256(base + 0x00 + be(index, B4) + sig[..16])[..16];
         [
-            merkle(base + Z3, STEPS[1..], index, sig[16..224], node),
-            ...fors(base, sig[224..], digest, shift - 13, offset + 8192),
+            merkle(base, nil, 256, index, sig[16..224], node),
+            ...fors(base, sig[224..], digest << 13, offset + 8192),
         ]
     }
 }
 
-// `layers` holds the remaining layer words.
+// One XMSS layer per byte of `layers`, which holds the remaining layer heights.
 fn hypertree(block: Bytes, sig: Bytes, layers: Bytes, tree: Int, leaf: Int, msg: Bytes) -> Bytes {
     if layers == nil {
         msg
     } else {
-        let prefix = block + layers[..1] + be(tree, 18446744073709551616);
-        let keypair = be(leaf, 4294967296);
-        let checksum = 480 - nibble_sum(msg, 0);
-        let base = prefix + 0x00 + keypair;
-        // The checksum's three digits are the 34th byte's two nibbles and a lone 35th chain.
-        let last = chain(base + 0x00000022000000, STEPS[checksum & 15..], sig[544..560]);
-        let tips = wots(base + Z3, 65537, sig, msg + be(checksum >>> 4, 256), [last]);
-        let node = sha256(...[prefix + 0x01 + keypair + 0x0000000000000000, ...tips])[..16];
-        let root = merkle(prefix + 0x0200000000000000, STEPS[1..], leaf, sig[560..704], node);
+        let prefix = block + layers[..1] + be(tree, B8);
+        let keypair = be(leaf, B4);
+        let node = wots_key(
+            prefix + 0x01 + keypair + Z8,
+            prefix + 0x00 + keypair + Z3,
+            sig[..560],
+            msg + be(checksum(msg) << 4, 65536),
+        );
+        let root = merkle(prefix + 0x0200000000000000, nil, 256, leaf, sig[560..704], node);
         hypertree(block, sig[704..], layers[1..], tree >>> 9, tree & 511, root)
     }
 }
 
-fn stateless(block: Bytes, sl_root: Bytes, sf_root: Bytes, msg: Bytes, sig: Bytes) -> Bytes {
-    assert sig.length == 5777;
-
-    let seed = block[..16];
-    let r = sig[1..17];
-    let digest = sha256(
-        r + seed + sha256(r + seed + sl_root + 0x0000 + sf_root + msg) + 0x00000000,
-    );
-    let tree = uint(digest[17..22]) & 68719476735;
-    let leaf = uint(digest[22..24]) & 511;
-    let prefix = block + 0x00 + be(tree, 18446744073709551616);
-    let keypair = be(leaf, 4294967296);
-    let roots = fors(prefix + 0x03 + keypair, sig[17..2257], uint(digest[0..17]) >>> 6, 117, 0);
-    let root = sha256(...[prefix + 0x04 + keypair + 0x0000000000000000, ...roots])[..16];
-    hypertree(block, sig[2257..], 0x0001020304, tree, leaf, root)
+inline fn stateless(
+    block: Bytes,
+    rs: Bytes,
+    sl_root: Bytes,
+    sf_root: Bytes,
+    msg: Bytes,
+    sig: Bytes,
+) -> Bool {
+    let digest = sha256(rs + sha256(rs + sl_root + 0x0000 + sf_root + msg) + 0x00000000);
+    // Masks and logical shifts ignore the sign, so these don't need `uint`'s leading zero byte.
+    let tree = (digest[17..22] as Int) & 68719476735;
+    let leaf = (digest[22..24] as Int) & 511;
+    let prefix = block + 0x00 + be(tree, B8);
+    let keypair = be(leaf, B4);
+    let roots = fors(prefix + 0x03 + keypair + Z3, sig[17..2257], uint(digest[..17]), 0);
+    let root = sha256(...[prefix + 0x04 + keypair + Z8, ...roots])[..16];
+    (sig.length == 5777)
+        & (hypertree(block, sig[2257..], 0x0001020304, tree, leaf, root) == sl_root)
 }
 
 /// Verifies a SHRINCS signature over a 32-byte message hash, with an empty context. Returns
 /// `nil` if the signature is valid, and raises otherwise, including for wrong lengths and pairs.
 export fn verify_shrincs(public_key: Bytes, message_hash: Bytes, signature: Bytes) {
-    assert public_key.length == 48 && message_hash.length == 32 && signature.length > 0;
-
-    let block = public_key[..16] + Z48;
+    // Every check is folded into one final `assert`, since a rejection only has to raise at some
+    // point. Anything computed from malformed inputs either raises or fails those checks.
+    let seed = public_key[..16];
+    // `seed || Z48`, from shifting 0x01 || seed left by 48 bytes, which is shorter than the constant.
+    let block = ((((0x01 + seed) as Int) << 384) as Bytes)[1..];
+    // The randomizer R and the seed, which start both message digests.
+    let rs = signature[1..17] + seed;
     let sl_root = public_key[16..32];
     let sf_root = public_key[32..48];
-    let height = (signature[0] as Int) & 255;
+    // 256 plus the height of the stateful leaf, or 511 for a stateless signature.
+    let level = (0x01 + signature[..1]) as Int;
 
-    if height == 255 {
-        assert stateless(block, sl_root, sf_root, message_hash, signature) == sl_root;
-    } else {
-        assert stateful(block, sl_root, sf_root, message_hash, signature, height) == sf_root;
-    }
+    assert (public_key.length == 48)
+        & (message_hash.length == 32)
+        & if level == 511 {
+            stateless(block, rs, sl_root, sf_root, message_hash, signature)
+        } else {
+            stateful(block, rs, sl_root, sf_root, message_hash, signature, level)
+        };
 }
